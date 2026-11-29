@@ -38,7 +38,6 @@
 // 缓存缺失时明确报错并指出该跑哪条命令，不自己偷偷联网、也不产出半份。
 import fs from "node:fs";
 import path from "node:path";
-import { at } from "../shared/root.mjs";
 import { API_VERSION, SOURCE, CACHE_FILE } from "./api-source.mjs";
 
 /** 参考件落点（随包，App 根目录约定下由宿主读 skills/）。 */
@@ -190,7 +189,7 @@ export const apiReferenceTask = {
   name: "api-reference",
   about: `permission table (${API_VERSION}) + granted set → ${OUT_DIR}/*.md`,
   plan: () => {
-    const cacheFile = at(CACHE_FILE);
+    const cacheFile = CACHE_FILE;
     if (!fs.existsSync(cacheFile)) {
       throw new Error(
         `缺权限表缓存：${CACHE_FILE}\n` +

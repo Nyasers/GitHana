@@ -8,9 +8,10 @@
 //
 // ## 缓存位置与是否入库
 //
-// 落在 `.tmp/permission-table/`（`.tmp*` 已被 .gitignore 覆盖，不入库）。理由是这张表是
-// **上游数据的快照**：入库会让仓库里多一份会过期的复本，而它随时可以重拉。不入库的代价是
-// CI 要先跑一次本脚本——与 CI 现有做法一致（那里也是先 `fetch-vendor` 再 `check`）。
+// 落在 git 公共目录下的 `permission-table/`（主仓 `.git/permission-table/`，链接工作树共用同一份）。
+// 理由是这张表是**上游数据的快照**：入库会让仓库里多一份会过期的复本，而它随时可以重拉；
+// 而放工作树的 `.tmp/` 会让每个新建工作树都要重拉一次。不入库的代价是 CI 要先跑一次本脚本
+// ——与 CI 现有做法一致（那里也是先 `fetch-vendor` 再 `check`）。
 //
 // ## 版本钉死
 //
@@ -29,7 +30,6 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
-import { at } from "../shared/root.mjs";
 import { errText } from "../shared/err-text.mjs";
 import { isDirectRun } from "../shared/run.mjs";
 
@@ -60,7 +60,7 @@ function validateTable(json, source) {
 
 /** 缓存是否就绪（形状可读）。返回 null 或统计。 */
 export function cacheStatus() {
-  const p = at(CACHE_FILE);
+  const p = CACHE_FILE;
   if (!fs.existsSync(p)) return null;
   try {
     return validateTable(JSON.parse(fs.readFileSync(p, "utf8")), CACHE_FILE);
@@ -124,10 +124,10 @@ async function main() {
   }
   const stat = validateTable(json, SOURCE);
 
-  fs.mkdirSync(at(CACHE_DIR), { recursive: true });
-  const tmp = at(CACHE_FILE) + ".tmp";
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+  const tmp = CACHE_FILE + ".tmp";
   fs.writeFileSync(tmp, text, "utf8");
-  fs.renameSync(tmp, at(CACHE_FILE));
+  fs.renameSync(tmp, CACHE_FILE);
   const sha = createHash("sha256").update(text).digest("hex");
   console.log(`[permission-table] 完成：${stat.permissions} 个权限，${stat.entries} 条端点`);
   console.log(`[permission-table] sha256 ${sha}`);
