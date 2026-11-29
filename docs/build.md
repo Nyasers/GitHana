@@ -206,8 +206,10 @@ LightningCSS **都不会碰字符串内部**，所以它成了产线外的孤儿
 
 ```bash
 cd $HOME/.hanako/apps/githana/bin        # Windows: H:\.hanako\apps\githana\bin
-echo '{"op":"get","service":"hana-githana","account":"kek"}' | node keyring.worker.mjs
-# 期望 {"ok":true,"value":"…"}；失败会是 kind=native_binding_unavailable
+echo '{"op":"get","service":"hana-githana","account":"kek"}' | node keyring.worker.mjs \
+  | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).ok"
+# 期望 true；失败时 worker 回 {"ok":false,"kind":"native_binding_unavailable",…}，这行会打 false。
+# 不要把 value 打出来：那就是 KEK 本身，进了终端记录或截图等于交出解开全部密文的钥匙。
 ```
 
 随后 `/api/apps/githana/routes/status` 的 `tokenConfigured` 应为 `true`，设置页显示已连接。

@@ -1,8 +1,10 @@
 # 运行时依赖、出包与安装
 
-## 运行时依赖：只有 git
+## 运行时依赖：git 由宿主提供，原生模块随包
 
-本包不内嵌任何二进制。唯一的外部可执行文件是 git，由宿主提供：
+包里没有**可执行程序**，但带了一份原生模块的二进制：`@napi-rs/keyring` 的平台包在
+`bin/node_modules/@napi-rs/` 下（单平台一份 `.node`，universal 六份）。它靠 Node 的 N-API 加载，
+不是独立进程。外部可执行文件只有一个 git，由宿主提供：
 
 | 平台 | git 来源 | 用户要做什么 |
 |------|---------|--------------|
@@ -101,5 +103,7 @@ pnpm run pack --target universal   # → releases/githana-v<版本>-universal.zi
 `<HANA_HOME>/apps/<id>/`。
 
 没有源码镜像那一步：`pack.mjs` 自己暂存净包（末级目录名 = `manifest.id`），直接从源码目录出包；
-`node_modules` 是构建期的东西，不进包。手把目录塞进 `apps/` 只是兜底，会以「未登记」出现在
-市场「已安装」→「待批准」，需要在那里批准。
+根 `node_modules/` 是构建期的东西，不进包。交付树里只有一个 `node_modules` 是故意的：
+`bin/node_modules/@napi-rs/`——钥匙环 worker 在运行期用 `createRequire` 找它，路径必须相对于 `bin/`
+（缺失会静默退化成「未登录」，见 [build.md](build.md) 的验收一节，`check:all` 里有门禁）。
+手把目录塞进 `apps/` 只是兜底，会以「未登记」出现在市场「已安装」→「待批准」，需要在那里批准。

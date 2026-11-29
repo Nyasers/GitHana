@@ -22,6 +22,7 @@ reach the artifact are not listed.
 | scheduler | 0.28.0 | MIT License | 构建期内联 |
 | react-is | 19.2.8 | MIT License | 构建期内联 |
 | use-sync-external-store | 1.6.0 | MIT License | 构建期内联 |
+| antd | 6.6.3 | MIT License | 构建期内联 |
 | openpgp（OpenPGP.js） | 6.3.3 | GNU LGPL v3.0 or later | 随包独立库（运行期加载） |
 | zod | 4.6.7 | MIT License | 随包独立库（运行期加载） |
 | @napi-rs/keyring | 2.1.2 | MIT License | 随包原生模块（含平台二进制） |
@@ -66,6 +67,12 @@ These are inlined into `ui/settings.bundle.js` at build time. Their original pac
 
 - Purpose: 由 `@hana/app-sdk` 的 components 产物内联进来（外部状态订阅）。
 - Form: 不在本包 `node_modules` 里；随 SDK 的 components 产物一起被打进 `ui/settings.bundle.js`。
+- License: MIT License（正文见本文件末尾）
+
+### antd 6.6.3
+
+- Purpose: 由 `@hana/app-sdk` 的 components 产物内联进来（图标基础样式）。
+- Form: **只进了样式字符串，没进组件代码**：SDK 在运行期用 `createElement('style')` 注入的那段`.anticon{…}`（压缩前约 900 字节）随 `ui/settings.bundle.js` 进包。antd 的组件与其余样式没有进包。
 - License: MIT License（正文见本文件末尾）
 
 ## Shipped as a standalone library file

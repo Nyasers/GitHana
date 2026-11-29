@@ -22,8 +22,10 @@
 // 不手抄。判据是「代码进不进交付面」，不是「是不是依赖」：构建工具（rspack 等）不进产物，不列。
 //
 // 典型陷阱：`@hana/app-sdk` 自带的 `THIRD_PARTY_NOTICES.txt`（约 93 KB、83 个包）描述的是它的
-// `app-ui.js` 产物；本 App 只内联它的 `components` / `ui` 入口，antd 生态一个字节都没进包。
-// 所以那份文件整份搬运即失真——这里只列本包实际含有的组件。它仍被读，但只作**数据源**
+// `app-ui.js` 产物；本 App 只内联它的 `components` / `ui` 入口，antd 的组件代码没有进包。但
+// components 产物里内联了几段运行时注入的样式字符串，其中一段是 antd 图标基础样式（`.anticon{…}`，
+// 压缩前约 900 字节）——所以 antd 在表里，形态写「SDK 转述的一小段 CSS」。
+// SDK 那份文件整份搬运即失真（多了 80 来个本包根本没有的包）；它仍被读，但只作**数据源**
 // （取 SDK 内联那几个包的版本），不随包分发。
 //
 // ## 法条正文逐字节取自仓库
@@ -129,7 +131,7 @@ function licenseSections() {
  */
 function componentTable() {
   const sdkV = packedVersion();
-  const sdkInlined = sdkInlinedVersions(["react-is", "use-sync-external-store"]);
+  const sdkInlined = sdkInlinedVersions(["react-is", "use-sync-external-store", "antd"]);
   return {
     inlined: [
       {
@@ -174,6 +176,15 @@ function componentTable() {
         license: "MIT License",
         purpose: "由 `@hana/app-sdk` 的 components 产物内联进来（外部状态订阅）。",
         form: "不在本包 `node_modules` 里；随 SDK 的 components 产物一起被打进 `ui/settings.bundle.js`。",
+      },
+      {
+        name: "antd",
+        version: sdkInlined["antd"],
+        license: "MIT License",
+        purpose: "由 `@hana/app-sdk` 的 components 产物内联进来（图标基础样式）。",
+        form:
+          "**只进了样式字符串，没进组件代码**：SDK 在运行期用 `createElement('style')` 注入的那段" +
+          "`.anticon{…}`（压缩前约 900 字节）随 `ui/settings.bundle.js` 进包。antd 的组件与其余样式没有进包。",
       },
     ],
     shipped: [

@@ -112,7 +112,7 @@ function spawnErrorMessage(bin, code, resolved) {
   if (code === "ENOENT") {
     const bundledHint =
       resolved && resolved.bundledMissing
-        ? " (the vendored copy bundled with the plugin is missing, so it fell back to the system PATH; run scripts/fetch-vendor.mjs to download the bundled " + bin + ")"
+        ? " (the vendored copy bundled with the plugin is missing, so it fell back to the system PATH; run scripts/vendor/fetch-vendor.mjs to download the bundled " + bin + ")"
         : "";
     return (
       "executable \"" + bin + "\" not found" + bundledHint + ": make sure " + bin +

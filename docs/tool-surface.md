@@ -120,8 +120,8 @@ tools/
                         #   run/ workflow/ cache/ label/ + api.js
   lib/                  # 共享层：surface（路由 + zod 参数校验的唯一入口）/ verbs（跨工具动词索引）
                         #   / params / gh / pr / issue / repo / ci / release / label / transfer
-                        #   / exec / rest / rest.worker / context / bin / remote-helper-shim
-                        #   / git-remote-helper / identity / github / sign-shim
+                        #   / exec / rest / context / bin / remote-helper-shim / identity
+                        #   / github / sign-shim
 skills/githana/SKILL.md # 随包手册（逐 action 参数 + 什么时候用 + 能力边界与逃生门）
 ```
 

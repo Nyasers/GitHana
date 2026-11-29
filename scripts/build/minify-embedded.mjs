@@ -153,11 +153,19 @@ export async function minifyEmbeddedCode(code, opts = {}) {
 
   if (!jobs.length) return { code, changed: 0, before: code.length, after: code.length };
 
-  // 从后往前替换，避免前面的编辑移动后面的 range。
-  jobs.sort((a, b) => b.node.start - a.node.start);
-  let out = code;
+  // 升序 + 游标拼接。**不能从后往前改**：一个 job 可能嵌套在另一个 job 里（模板中的模板 / 长字面量），
+  // 先处理内层会让外层用原始的 end 去 slice，而 out 的长度已经变了——静默吃掉后面的代码。
+  // 升序时外层先落位，内层因为 start < cursor 被跳过（它的内容由外层重建一并带进新内容）。
+  jobs.sort((a, b) => a.node.start - b.node.start);
+  let out = "";
+  let cursor = 0;
   let changed = 0;
+  let skipped = 0;
   for (const job of jobs) {
+    if (job.node.start < cursor) {
+      skipped += 1;
+      continue;
+    }
     const before = job.node.end - job.node.start;
     let replacement;
     if (job.type === "literal") {
@@ -166,10 +174,13 @@ export async function minifyEmbeddedCode(code, opts = {}) {
       replacement = await rebuildTemplate(job.node, code);
       if (replacement === null) continue; // 数据段（如 base64 字体），不碰
     }
-    out = out.slice(0, job.node.start) + replacement + out.slice(job.node.end);
+    out += code.slice(cursor, job.node.start) + replacement;
+    cursor = job.node.end;
     changed += 1;
     log(`内嵌代码压缩：${before} → ${replacement.length} 字节`);
   }
+  out += code.slice(cursor);
+  if (skipped) log(`内嵌代码压缩：${skipped} 处嵌套节点随外层一起重建，不单独处理`);
 
   return { code: out, changed, before: code.length, after: out.length };
 }

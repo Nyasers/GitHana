@@ -12,7 +12,7 @@
  * 如果哪天 SDK 自己补全了，这份声明会被同名导出覆盖——到时删掉本段即可。
  */
 
-import type { ComponentType, ReactNode } from "react";
+import type { ComponentType, CSSProperties, ReactNode } from "react";
 
 // 本文件是**模块**（有顶层 import/export），所以下面的 declare module 是「增强」而不是「覆盖」。
 // 少了 export {}，它会退化成环境声明，把 SDK 原有的 62 个导出全部盖掉（实测报 12 个 TS2305）。
@@ -21,14 +21,19 @@ export {};
 declare module "@hana/app-sdk/components" {
   /** 进行中的占位提示（运行期存在，SDK 的 d.ts 漏了）。 */
   export const Busy: ComponentType<{ label?: ReactNode; className?: string }>;
-  /** 错误态展示（运行期存在，SDK 的 d.ts 漏了）。 */
+  /**
+   * 错误态展示（运行期存在，SDK 的 d.ts 漏了）。
+   *
+   * 字段名照 `components.js` 里的 `ErrorState({ title, message, action, className, style })`
+   * 抄，不靠名字猜：`title` 是标题、`message` 是正文、`action` 是右侧动作区（按钮组）。
+   * 回过头看，第一版写成了 description / detail / onRetry / retryLabel，那四个字段运行期根本不读。
+   */
   export const ErrorState: ComponentType<{
     title?: ReactNode;
-    description?: ReactNode;
-    detail?: ReactNode;
-    onRetry?: () => void;
-    retryLabel?: ReactNode;
+    message?: ReactNode;
+    action?: ReactNode;
     className?: string;
+    style?: CSSProperties;
   }>;
 }
 
