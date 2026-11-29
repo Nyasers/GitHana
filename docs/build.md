@@ -102,12 +102,43 @@ dist/
 这两条是与 DSHana 同一个口径。真正修掉的那批（`MonoText` 的 `title` 必填、`Error` 挂 `code`/`status`、
 `timer = null` 推成 `null` 字面量、`postJson` 的解构默认值）都是能直接改对的，没有用断言盖。
 
+### 这个门禁的真实覆盖边界
+
+`pnpm run check:type` 覆盖的是**语法、导入与类型表达式**。在 TypeScript 迁移第二层之前，
+**JSX 属性一面是零检查**，原因不在 `tsconfig`，在依赖：`@types/react` 不在 `devDependencies` 里，
+而 `react` 自己不随包发类型，于是 JSX 命名空间解析不出来、属性检查整层关闭，
+SDK 那几十个 `ComponentType` 全部退化成不受约束的形态。实测在那套依赖下
+`<Button variant="bogus" />` 零报错。
+
+第二层把 `@types/react` 与 `@types/react-dom` 放进 `devDependencies`。装上之后同一份源码
+一次报出 51 条：49 条来自 `useState(null)` / `useRef(null)` 被推断成字面量 `null`
+（`null` 就是状态类型，于是任何赋值都非法），1 条是 `<SaveButton status={saveStatus}>`
+（`string` 不是 `SaveButtonStatus`），1 条是 `createRoot(document.getElementById("root"))` 的
+`null` 守卫。51 条全部用真注解修掉，没有 `as any` / `@ts-ignore`。
+
+所以看这个门禁时要知道它的历史边界：加 React 类型之前，「tsc 0 错误」只说明语法与导入没问题，
+props 面是零保护；现在两者都在。React 类型是**类型检查的硬依赖**，不是开发便利：
+删掉它，这道门禁会静默退回只查语法。
+
+### 服务端形状与第 3 层的接缝
+
+设置页消费的那几个端点的响应形状，现在以 `ui/src/settings.tsx` 顶部的 `type` 声明为准
+（`SettingsState` / `SecretInfo` / `AppStatus` / `PublishedInfo` / `Author` / `IdentityResponse` /
+`OAuthStartResponse` / `OAuthPollResponse` 等），每个类型都标了它来自哪个端点与后端函数。
+`getJson<T>` / `postJson<T>` 在调用处指定形状，所以「页面以为的字段」是集中且可读的。
+
+这一层只做到「形状写下来，并在读取处使用」；**边界上没有校验**：`getJson<T>` 的返回是调用方
+声明的断言，服务端改了字段名不会被发现。第 3 层（状态与数据层）接的就是这里：把这些类型
+搬进 `ui/src/types/`，在 fetch 出口加响应校验，并把本页未声明的字段（`status.host` /
+`status.resolution` / `rest.binaryChannel`）纳入或显式排除。
+
 `ui/src/types/` 下两个文件，形态不同且不能混：
 
-- `hana-app-sdk.d.ts` 是**模块增强**（有顶层 `import` / `export {}`）。它补的是一处 SDK 自己的缺口：
-  `@hana/app-sdk/dist/components.d.ts` 的导出名单比 `components.js` 少两个——`Busy` 与 `ErrorState`
-  在运行期真实存在（各自有 `as Busy` / `as ErrorState`），类型声明里却没有。**`node_modules` 不动**，
-  本地补声明；SDK 升级后要复查这两条增强是否仍然必要（补上了就该删）。
+- `hana-app-sdk.d.ts` 是**模块增强**（有顶层 `import` / `export {}`）。它补的是 SDK 自己的缺口：
+  `@hana/app-sdk/dist/components.d.ts` 的导出名单比 `components.js` 少四个——`Busy`、`ErrorState`、
+  `Checkbox`、`EmptyState` 在运行期真实存在（`components.js` 的导出表里逐个在），类型声明里却没有。
+  形状一律照 `components.js` 的实际解构参数与 `_settings-types.d.ts` 的同名 interface 核，不凭名字猜。
+  **`node_modules` 不动**，本地补声明；SDK 升级后要复查这四条增强是否仍然必要（补上了就该删）。
 - `assets.d.ts` 是**全局声明**，刻意不含 `import` / `export`。带顶层导出的文件是模块，里面写
   `declare module "*.css"` 不会全局生效（实测 side-effect import 仍报 TS2882）。
 
