@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/sync-app-tools.mjs — 把本机宿主自带的作者工具刷进 scripts/hana-app-tools/。
+ * scripts/vendor/sync-app-tools.mjs — 把本机宿主自带的作者工具刷进 scripts/hana-app-tools/。
  *
  * ## 为什么要有这份拷贝，为什么需要本脚本
  *
@@ -25,10 +25,11 @@
  * 版本」始终可查，人工不必再手抄哈希。
  *
  * 用法：
- *   node scripts/sync-app-tools.mjs                 # 同步（源自动探测）
- *   node scripts/sync-app-tools.mjs --check         # 只校验，有漂移则 exit 1
- *   node scripts/sync-app-tools.mjs --source <dir>  # 指定源目录
+ *   node scripts/vendor/sync-app-tools.mjs                 # 同步（源自动探测）
+ *   node scripts/vendor/sync-app-tools.mjs --check         # 只校验，有漂移则 exit 1
+ *   node scripts/vendor/sync-app-tools.mjs --source <dir>  # 指定源目录
  */
+import { ROOT } from "../shared/root.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -36,7 +37,6 @@ import path from "node:path";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const DEST = join(ROOT, "scripts", "hana-app-tools");
 const PROVENANCE = join(DEST, "PROVENANCE.json");
 const HANA_HOME =
@@ -166,10 +166,10 @@ function main() {
   if (check) {
     if (changed.length) {
       console.error(`[sync-app-tools] 有漂移：${changed.join("、")}`);
-      console.error("  跑 node scripts/sync-app-tools.mjs 同步（本机宿主为源）。");
+      console.error("  跑 node scripts/vendor/sync-app-tools.mjs 同步（本机宿主为源）。");
     } else {
       console.error(`[sync-app-tools] PROVENANCE 与源不一致（hanaVersion 应为 ${version}）。`);
-      console.error("  跑 node scripts/sync-app-tools.mjs 刷新。");
+      console.error("  跑 node scripts/vendor/sync-app-tools.mjs 刷新。");
     }
     process.exit(1);
   }

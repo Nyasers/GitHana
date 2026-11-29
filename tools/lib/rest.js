@@ -7,7 +7,7 @@
  * ## 形状
  *
  * 本模块是「调用 REST」的唯一入口，与 exec.js 之于 git 子进程同构。它负责：
- *   · 定位并 spawn REST worker（tools/lib/rest.worker.mjs，随包进 bin/）；
+ *   · 定位并 spawn REST worker（entries/rest.worker.mjs，随包进 bin/）；
  *   · **显式补 `--allow-net`**（见下）；
  *   · 把一批请求交给 worker、把结果归一成 { ok, status, json, text, error }；
  *   · 统一超时与基础设施错误的可读文案。
@@ -60,8 +60,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { pluginRoot } from "./bin.js";
+import { entryCandidates } from "./entry-paths.js";
 import { trackChildProcess } from "./exec.js";
 import { getToolSecretToken } from "./context.js";
 
@@ -76,13 +75,9 @@ export const DEFAULT_REST_TIMEOUT_SEC = 60;
  */
 export const INERT_REST_TOKEN = "hana-githana-rest-placeholder";
 
-/** worker 的候选位置：交付树（bin/）优先，源码树（tools/lib/）兜底。 */
+/** worker 的候选位置：交付树（bin/）优先，源码树（entries/）兜底。 */
 function workerCandidates() {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const out = [path.join(pluginRoot(), "bin", "rest.worker.mjs")];
-  const src = path.join(here, "rest.worker.mjs");
-  if (!out.includes(src)) out.push(src);
-  return out;
+  return entryCandidates("rest.worker.mjs");
 }
 
 /** 定位 worker 文件；找不到返回 null（调用方给可读错误，不抛裸异常）。 */

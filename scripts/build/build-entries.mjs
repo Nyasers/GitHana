@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/build-entries.mjs — 构建 bin/ 下的独立入口（gpg.shim.mjs / rest.worker.mjs /
+ * scripts/build/build-entries.mjs — 构建 bin/ 下的独立入口（gpg.shim.mjs / rest.worker.mjs /
  * git-remote-helper.mjs）与随包库文件（zod.min.mjs）。
  *
  * ## 这一批是什么
@@ -10,7 +10,7 @@
  * `bin/` 下的入口分三类：
  *   · `app.mjs` —— App 主体，由 build-server.mjs 单独打（宿主要缓存它，产物要逐字节可复现）；
  *   · `gpg.shim.mjs` / `rest.worker.mjs` / `git-remote-helper.mjs` —— **被 spawn 出去的
- *     独立进程**，各自单文件；
+ *     独立进程**（源码在仓库根的 `entries/`），各自单文件；
  *   · `openpgp.min.mjs` —— 随包库文件，上游发行物**原样**拷入（见下）。
  * 本脚本负责第二类。它们与 app.mjs 不共享运行时，也互不共享（各自独立进程），
  * 所以**逐入口分别构建**、不做多入口一次构建（那会切出共享 chunk，让"哪个文件是入口"变模糊）。
@@ -53,26 +53,31 @@
  *
  * 产物：dist/bin/{gpg.shim,rest.worker,git-remote-helper,zod.min}.mjs（**直接写交付树**，不经 build/ 中转）。
  *
- * 用法：node scripts/build-entries.mjs
+ * 用法：node scripts/build/build-entries.mjs
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { rspack } from "@rspack/core";
+import { ROOT } from "../shared/root.mjs";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const appDir = path.resolve(here, "..");
+const appDir = ROOT;
 const outDir = path.join(appDir, "dist", "bin");
 
-/** 本批入口：产物名 → 源文件。名字即产物名，源在 tools/lib/ 下。 */
+/** 本批入口：产物名 → 源文件。名字即产物名，源在仓库根的 entries/ 下。 */
 const ENTRIES = {
-  "gpg.shim": path.join(appDir, "tools", "lib", "gpg.shim.mjs"),
-  "rest.worker": path.join(appDir, "tools", "lib", "rest.worker.mjs"),
+  "gpg.shim": path.join(appDir, "entries", "gpg.shim.mjs"),
+  "rest.worker": path.join(appDir, "entries", "rest.worker.mjs"),
+  // 钥匙环 worker：它要 require('@napi-rs/keyring')，而那个包的 JS 部分只是一份 NAPI-RS
+  // 自动生成的 loader（静态列出 11 个平台包，按 process.platform/arch 选）。那份 loader 内联
+  // 进本产物，**平台包（.node）留在 bin/node_modules/ 外部解析**——JS 随包、二进制按平台装。
+  // 实测：内联后 4.2 KB，比「worker 2 KB + keyring 包 34 KB」小 32 KB。
+  "keyring.worker": path.join(appDir, "entries", "keyring.worker.mjs"),
   // git remote helper：由 git 按 PATH 拉起的独立进程（运行期由 remote-helper-shim 生成的
   // `git-remote-githana` 包装脚本调用）。产物名刻意**不等于** git 要找的那个名字——
   // git 找的是 PATH 里的 `git-remote-githana`（无扩展名），那是包装脚本的名字；
   // 这里打的是被包装调用的脚本本身，放在 bin/ 下与其它入口同层。
-  "git-remote-helper": path.join(appDir, "tools", "lib", "git-remote-helper.mjs"),
+  "git-remote-helper": path.join(appDir, "entries", "git-remote-helper.mjs"),
 };
 
 /**
@@ -117,7 +122,15 @@ function configFor(outName, entryFile, isLibrary = false) {
     // OpenPGP.js 外置为同目录的运行期相对 import（与 app.mjs 共用 bin/openpgp.min.mjs）。
     // zod 在这里**不能**外置：本脚本的产物之一就是 bin/zod.min.mjs 本身，外置会打出一个只含
     // 一条 import 的空壳。
-    externals: { openpgp: "module ./openpgp.min.mjs" },
+    // 钥匙环平台包（`@napi-rs/keyring-*`，含 `/package.json` 子路径）与任何 `.node` 一律外置：
+    // 它们是二进制，归 bin/node_modules/ 投递，运行期由 createRequire 从产物目录向上解析。
+    externals: ({ request }, callback) => {
+      if (!request) return callback();
+      if (request === "openpgp") return callback(null, "module ./openpgp.min.mjs");
+      if (request.startsWith("@napi-rs/keyring-")) return callback(null, "commonjs " + request);
+      if (request.endsWith(".node")) return callback(null, "commonjs " + request);
+      return callback();
+    },
     module: {
       // .sql 当作文本内联：bin 侧（git-remote-helper）也会用到 db.js。
       rules: [{ test: /\.sql$/, type: "asset/source" }],

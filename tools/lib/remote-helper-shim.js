@@ -114,7 +114,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { entryCandidates } from "./entry-paths.js";
 import { pluginRoot } from "./bin.js";
 import { getToolDataDir } from "./context.js";
 
@@ -169,14 +169,9 @@ export const GIT_FETCH_AUTH_NOTE =
   "the helper itself decrypts the GitHub App token and sends HTTPS)" +
   " — this also works from another machine; go to the GitHana settings page and click \"Sign in with GitHub\" to complete authorization";
 
-/** helper 在交付树里的位置（bin/ 与 app.mjs 同层）。 */
+/** helper 在交付树里的位置（bin/ 与 app.mjs 同层）；源码树兜底在 entries/。 */
 function helperScriptCandidates() {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const out = [path.join(pluginRoot(), "bin", "git-remote-helper.mjs")];
-  // 源码树兜底：未构建时（开发态）直接跑 tools/lib/ 下那份。
-  const src = path.join(here, "git-remote-helper.mjs");
-  if (!out.includes(src)) out.push(src);
-  return out;
+  return entryCandidates("git-remote-helper.mjs");
 }
 
 /** 定位 helper 脚本；找不到返回 null（调用方不注入 insteadOf，git 走原生路径）。 */

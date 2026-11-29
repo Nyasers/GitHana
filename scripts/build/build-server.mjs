@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/build-server.mjs — 把服务端代码打成单入口 bundle（bin/app.mjs）。
+ * scripts/build/build-server.mjs — 把服务端代码打成单入口 bundle（bin/app.mjs）。
  *
  * ## 为什么打 bundle
  *
@@ -45,15 +45,15 @@
  * 写进去立刻又拷出来，只会让"产物到底在哪"多一个需要判断的间接层。
  * build-app.mjs 负责先清空 dist/、再依次调起各构建脚本。
  *
- * 用法：node scripts/build-server.mjs
+ * 用法：node scripts/build/build-server.mjs
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { rspack } from "@rspack/core";
+import { ROOT } from "../shared/root.mjs";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const appDir = path.resolve(here, "..");
+const appDir = ROOT;
 const entry = path.join(appDir, "app.js");
 const outDir = path.join(appDir, "dist", "bin");
 

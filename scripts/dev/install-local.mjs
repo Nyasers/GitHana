@@ -6,7 +6,7 @@
 // 走宿主自己的扩装面（与界面里「安装本地包」同一条）：
 //   DELETE /api/extensions/app:<id>
 //   → POST /api/extensions/install（source = { type: "local", path }）
-//   → POST /api/extensions/staged/<stagedId>/confirm
+//   → POST /api/extensions/install-tasks {action:"confirm"}（主路，见 confirmStaged）
 //   → 轮询本 App 的 Status 端点，确认服务端入口已加载、路由应答
 // 宿主的地址与令牌取自 <HANA_HOME>/server-info.json（{ port, token }）——HANA_HOME 缺省
 // 是 ~/.hanako，可用 --home 或环境变量 HANA_HOME 覆盖。
@@ -100,6 +100,48 @@ function digest(path) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * 确认暂存安装，返回与直调形态一致的 `{status, record}`。
+ *
+ * 主路径是后台任务（`POST /api/extensions/install-tasks {action:"confirm"}`）：它在 1.6.2-beta 的
+ * 宿主上可用，而直调 `POST /api/extensions/staged/<id>/confirm` 对同一台宿主回 404。老版本宿主
+ * 反过来（有直调、没 install-tasks），所以两条都留，用第一次调用是否失败决定走哪条。
+ * 任务型确认比直调多一层好处：它自带 `progress.phase`，卡在哪里看得出来，不是只能等超时。
+ */
+async function confirmStaged(stagedId) {
+  let submitted = null;
+  try {
+    submitted = await api("POST", "/api/extensions/install-tasks", { action: "confirm", stagedId }, 60000);
+  } catch (e) {
+    log(`  install-tasks 不可用（${errText(e)}），回落到直调确认`);
+  }
+
+  const taskId = submitted && submitted.task && submitted.task.id;
+  if (typeof taskId !== "string" || !taskId) {
+    return api("POST", `/api/extensions/staged/${stagedId}/confirm`, undefined, 900000);
+  }
+
+  const deadline = Date.now() + 900000;
+  let last = "queued";
+  for (;;) {
+    await sleep(1000);
+    const snap = await api("GET", `/api/extensions/install-tasks/${taskId}`, undefined, 30000);
+    const task = (snap && snap.task) || {};
+    const status = task.status;
+    const phase = (task.progress && task.progress.phase) || "";
+    last = `${status || "?"}/${phase || "?"}`;
+    if (status === "completed") {
+      const result = task.result || {};
+      return { status: result.status || "installed", record: result.record || {} };
+    }
+    if (status === "failed" || status === "cancelled") {
+      const detail = JSON.stringify(task.error || task).slice(0, 400);
+      throw new Error(`确认安装${status === "failed" ? "失败" : "被取消"}：${detail}`);
+    }
+    if (Date.now() > deadline) throw new Error(`等待确认任务超时（task ${taskId}，最后状态 ${last}）`);
+  }
+}
+
 async function main() {
   const bytes = statSync(zip).size;
   const sha = await digest(zip);
@@ -136,7 +178,7 @@ async function main() {
   );
 
   log("3/4 确认安装 …");
-  const confirmed = await api("POST", `/api/extensions/staged/${stagedId}/confirm`, undefined, 900000);
+  const confirmed = await confirmStaged(stagedId);
   log(`  status=${confirmed.status} version=${confirmed.record.version}`);
 
   log(`4/4 等 Status 端点应答（最多 ${readyTimeoutSec} 秒）…`);

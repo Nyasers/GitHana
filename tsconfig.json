@@ -1,0 +1,28 @@
+{
+  // ui 域（设置页脚本）的类型检查配置。口径对齐 DSHana 的 tsconfig.ui.json：
+  //   - strict 打开，但 noImplicitAny 关着：本域是从 .jsx 迁过来的，纯 JS 存量还没补完类型，
+  //     严格隐式 any 会淹掉真问题（DSHana 的域配置也是这么定的）。
+  //   - jsx: react-jsx：与 swc 的 automatic runtime 一致，源码不写 import React。
+  //   - noUnusedLocals 打开：没用的变量在 UI 代码里就是漏改的痕迹，值得报出来。
+  "compilerOptions": {
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noImplicitAny": false,
+    // catch 变量保持 any：存量代码里满是 `catch (e) { e.message }` 的写法，改成 unknown
+    // 会逼出一批与类型安全无关的改写。与 noImplicitAny 同一条理由（迁移期）。
+    "useUnknownInCatchVariables": false,
+    "noUnusedLocals": true,
+    "noUnusedParameters": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["ui/src/**/*.ts", "ui/src/**/*.tsx", "ui/src/**/*.d.ts"]
+}

@@ -3,7 +3,7 @@
 //
 // scripts/derive/fetch-permission-table.mjs — 拉取上游「按权限索引端点」表到本地缓存
 //
-// 与 `scripts/fetch-vendor.mjs` 同一条纪律：**拉取与派生分开**。上游表在网络上，属于「拉取」；
+// 与 `scripts/vendor/fetch-vendor.mjs` 同一条纪律：**拉取与派生分开**。上游表在网络上，属于「拉取」；
 // `derive` 只负责「从手边的源算期望产物」。分开的好处是 CI 与离线重跑都能只跑 derive。
 //
 // ## 缓存位置与是否入库

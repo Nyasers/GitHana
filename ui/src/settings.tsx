@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * ui/src/settings.jsx — GitHana 设置页（React，复用宿主组件）。
+ * ui/src/settings.tsx — GitHana 设置页（React + TypeScript，复用宿主组件）。
  *
  * 用 @hana/app-sdk/components 里的宿主组件搭页面，而不是手抄样式：
  *   AppUiProvider（主题 / reduced-motion）+ SettingsPage / SettingsSection / SettingRow /
@@ -20,7 +20,7 @@
  * 账号摘要；页面没有任何「粘贴令牌」的入口（PAT 通道已删除）。Client ID 与署名身份也不收集：
  * 前者是本 App 注册的常量，后者由已登录账号推导。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   AppUiProvider,
@@ -41,6 +41,9 @@ import {
 import "@hana/app-sdk/components.css";
 import { hana } from "@hana/app-sdk/ui";
 import "./settings.css";
+
+/** 带 HTTP 语义的错误：页面靠 `code` / `status` 分辨「流程已不在服务端」与「网络抖动」。 */
+type HttpError = Error & { code?: string; status?: number };
 
 /** 共同作者的固定顺序与展示名（与 tools/actions/git/commit.js 的 CREDIT_KEYS 一致）。 */
 const IDENTITY_KEYS = ["user", "app", "agent"];
@@ -89,7 +92,7 @@ async function getJson(path) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data.text || data.error || data.message || `HTTP ${res.status}`);
+    const err: HttpError = new Error(data.text || data.error || data.message || `HTTP ${res.status}`);
     // status / code 必须在这里就带上：调用方靠它们分辨「流程已不在服务端（404，重试无意义）」
     // 与「网络或服务端抖动（可重试）」。不带走的话 `e.status === 404` 永远为假。
     err.code = data.code || (res.status === 504 ? "timeout" : "http_" + res.status);
@@ -99,7 +102,7 @@ async function getJson(path) {
   return data;
 }
 
-async function postJson(path, body, { signal } = {}) {
+async function postJson(path, body, { signal }: { signal?: AbortSignal } = {}) {
   const base = baseOrThrow();
   const res = await fetch(`${base}${path}`, {
     method: "POST",
@@ -110,7 +113,7 @@ async function postJson(path, body, { signal } = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data.text || data.error || data.message || `HTTP ${res.status}`);
+    const err: HttpError = new Error(data.text || data.error || data.message || `HTTP ${res.status}`);
     // 错误码要活到 catch 之外：页面据此决定给「重试」还是「去改设置」，
     // 而不是把所有失败都摊成同一行红字。
     err.code = data.code || (res.status === 504 ? "timeout" : "http_" + res.status);
@@ -176,7 +179,7 @@ function IdentitySelect({ ariaLabel, value, onChange }) {
 }
 
 /** 等宽的值文本（版本号、路径、密钥 ID）。 */
-function MonoText({ children, title }) {
+function MonoText({ children, title }: { children: ReactNode; title?: string }) {
   return (
     <span className="gh-val gh-mono" title={title || undefined}>
       {children}
@@ -551,7 +554,7 @@ function GitHanaSettings() {
   useEffect(() => {
     if (!oauth.flowId || oauth.status !== "waiting") return undefined;
     let cancelled = false;
-    let timer = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     let transient = 0;
 
     /** 服务端侧的可重试失败：flow 还在，只是这一跳没成。 */

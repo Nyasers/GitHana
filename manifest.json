@@ -3,7 +3,7 @@
   "id": "githana",
   "name": "GitHana",
   "version": "1.3.0",
-  "description": "把 git / gh / gpg 三条 CLI 接进 Hana：仓库状态与提交、GitHub PR、隔离 GPG 签名身份",
+  "description": "本地 git 与 GitHub 的 App 形态工具面：提交与推送、PR / issue / release / Actions 全流程，自带隔离的 OpenPGP 提交签名身份",
   "entry": "bin/app.mjs",
   "icon": "assets/icon.svg",
   "minAppVersion": "1.0.16-beta",

@@ -2,13 +2,13 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/dev/check-services.mjs — 服务面的纯函数自检（不开宿主、不跑 git）。
+ * scripts/check/check-services.mjs — 服务面的纯函数自检（不开宿主、不跑 git）。
  *
  * 为什么单独一份：`lib/services.js` 里真正跨进程的是两个 handler，它们要宿主才能跑；而夹在
  * 中间的两段纯逻辑——载荷归一 与 工具回执 → 结构化结果的解析——恰恰是最容易默默错的地方
  * （回执格式一改，解析就悄悄把成功读成失败，或把失败读成成功）。这两段在这里逐条钉住。
  *
- * 用法：node scripts/dev/check-services.mjs
+ * 用法：node scripts/check/check-services.mjs
  * 退出码：0 全过；1 有断言失败。
  */
 import assert from "node:assert/strict";

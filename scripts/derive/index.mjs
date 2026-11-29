@@ -26,7 +26,7 @@
 // 不进本表：
 //   · NOTICE / 法条正文原文 —— 是人写/上游原文的法律文本，不是"能推导"的东西；
 //   · 随包二进制（vendor/bin/）—— 由 fetch-vendor 按 sources.json 重建，源在网络上，
-//     且它属于「拉取」而非「派生」（`node scripts/fetch-vendor.mjs --check` 单独把关）；
+//     且它属于「拉取」而非「派生」（`node scripts/vendor/fetch-vendor.mjs --check` 单独把关）；
 //   · 权限表缓存（.tmp/permission-table/）—— 同上，由 derive/fetch-permission-table.mjs 拉取，
 //     入库会让仓库多一份会过期的复本。api-reference 只读那个缓存。
 //

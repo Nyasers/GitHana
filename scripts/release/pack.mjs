@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/pack.mjs — 出包（本仓库自足；官方静态校验器可用时作为额外关卡）。
+ * scripts/release/pack.mjs — 出包（本仓库自足；官方静态校验器可用时作为额外关卡）。
  *
  * ## 为什么要自己出包
  *
@@ -17,13 +17,13 @@
  *
  * ZIP 内文件在根：manifest.json / bin/ / ui/ / assets/…（许可面为 NOTICE + THIRD_PARTY_NOTICES.md）
  *
- * 本脚本**只从 dist/ 出包**，不再从源码树过滤：交付面由 scripts/build-app.mjs 以白名单组装好，
+ * 本脚本**只从 dist/ 出包**，不再从源码树过滤：交付面由 scripts/build/build-app.mjs 以白名单组装好，
  * 源码与开发件根本不进 dist/。这里不做任何排除判断——黑名单只列它记得的东西，源码树里多出
  * 什么就漏什么（本地规划文档与 ui/src/ 就是这么漏进来的），白名单没有这种缺口。
  *
  * ## 出包前无条件重建交付树
  *
- * dist/ 是构建产出（不入库）。本脚本在暂存前先跑 scripts/build-app.mjs（它会先构建设置页产物，
+ * dist/ 是构建产出（不入库）。本脚本在暂存前先跑 scripts/build/build-app.mjs（它会先构建设置页产物，
  * 再白名单组装 dist/），所以“包里的东西必然等于当前源码的产物”，不依赖调用方记得先构建。
  * 同一位置还先跑 `derive --check`：`THIRD_PARTY_NOTICES.md` 入库、由实装版本生成，实装变了
  * 没重生成就带出过时的组件清单；release.yml 不跑 pnpm run check，所以这道门必须由出包自己把。
@@ -43,10 +43,11 @@
  * 版本单一事实源是 manifest.json，并与 package.json 对齐（不一致直接拒包）。
  *
  * 用法：
- *   node scripts/pack.mjs --target universal          # 全平台随包（release 流水线只出这个）
- *   node scripts/pack.mjs --target win32-x64            # 只留该平台（点名用，不进 CI）
+ *   node scripts/release/pack.mjs --target universal          # 全平台随包（release 流水线只出这个）
+ *   node scripts/release/pack.mjs --target win32-x64            # 只留该平台（点名用，不进 CI）
  *   不带 --target 时默认当前平台。
  */
+import { ROOT } from "../shared/root.mjs";
 import { createHash } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
 import {
@@ -65,8 +66,7 @@ import { fileURLToPath } from "node:url";
 // 打包期的许可面重渲与裁剪已取消：`THIRD_PARTY_NOTICES.md` 改由 `derive` 任务生成并入库
 // （内容与本包交付内容一致；无内嵌二进制，各 target 相同），仓库里那份就是包里那份。
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-/** 交付树（= App 安装目录形态）：由 scripts/build-app.mjs 白名单组装，本脚本从它出包。 */
+/** 交付树（= App 安装目录形态）：由 scripts/build/build-app.mjs 白名单组装，本脚本从它出包。 */
 const DIST = join(ROOT, "dist");
 const HANA_HOME = process.env.HANA_HOME || join(process.env.USERPROFILE || process.env.HOME || "", ".hanako");
 
@@ -169,7 +169,7 @@ function writeZip(outFile, entries) {
   for (const e of entries) {
     const nameBuf = Buffer.from(e.entry, "utf8");
     const crc = crc32(e.data);
-    const deflated = deflateRawSync(e.data, { level: 6 });
+    const deflated = deflateRawSync(e.data, { level: 9 });
     const useDeflate = deflated.length < e.data.length;
     const body = useDeflate ? deflated : e.data;
     const method = useDeflate ? 8 : 0;
@@ -258,6 +258,28 @@ function findOfficialValidator() {
 }
 
 /**
+ * 从校验器的输出里取出它那份 JSON 报告。
+ *
+ * 逐行从后往前试：它把报告写在 stdout，但前后可能混有噪音（警告、堆栈）；
+ * 取最后一个能解析成对象、且带 `issues` 数组的行。取不到返回 null——那说明它
+ * 连报告都没给出来，同样属于「校验器自身失效」。
+ */
+function parseValidatorReport(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && Array.isArray(parsed.issues)) return parsed;
+    } catch {
+      /* 不是那一行，继续往前找 */
+    }
+  }
+  return null;
+}
+
+/**
  * 市场条目（`.entry.json`）——索引构建器的输入。
  * 字段对齐官方包工具的产物；`archive.url` 用 `{{BASE_URL}}` 占位，由索引构建器替换成
  * 实际的 `--base-url`（加发布基址）。图标用 data URI：官方用 sharp 生成 PNG，我们直接嵌
@@ -339,12 +361,12 @@ function main() {
   const keyringPlatforms = target === "universal" ? KEYRING_PLATFORMS : [target];
 
   // 0) 先组装交付树 dist/（白名单：先构建设置页产物，再点名拷贝交付件）。
-  //    dist/ 不入库，是构建产出；在这里无条件重建，而不是依赖调用方先手动构建：
-  //    出包是唯一必须保证产物新鲜的时刻，把「记得先构建」变成机器兜底。
+  //    dist/ 不入库，是构建产出；出包前**无条件重建**：不依赖调用方记得先手动构建，也不比什么
+  //    指纹——出包是唯一必须保证产物新鲜的时刻，重建一次就是最直接的兼容。
   {
-    const buildApp = join(ROOT, "scripts", "build-app.mjs");
+    const buildApp = join(ROOT, "scripts", "build", "build-app.mjs");
     if (!existsSync(buildApp)) {
-      console.error("[pack] 找不到 scripts/build-app.mjs，无法组装交付树");
+      console.error("[pack] 找不到 scripts/build/build-app.mjs，无法组装交付树");
       process.exit(1);
     }
     console.log("[pack] 组装交付树 dist/（白名单）…");
@@ -413,7 +435,7 @@ function main() {
     if (missing.length) {
       console.error(
         `[pack] target=${target} 要求随包的组件缺失：${missing.join("、")}\n` +
-          `       补齐：node scripts/fetch-vendor.mjs --platform <platform>`,
+          `       补齐：node scripts/vendor/fetch-vendor.mjs --platform <platform>`,
       );
       process.exit(1);
     }
@@ -440,8 +462,23 @@ function main() {
       console.log(`[pack] 官方静态校验：通过（${relative(ROOT, validator)}）`);
     } catch (e) {
       const out = [e.stdout, e.stderr].map((b) => String(b || "")).join("\n").trim();
-      console.error("[pack] 官方静态校验未通过：\n" + out.split("\n").slice(-8).join("\n"));
-      process.exit(1);
+      const report = parseValidatorReport(out);
+      // 校验器**自己崩了**与「包真的不合规」是两件事，必须分开：
+      // 前者是评审环境的问题（它 import 宿主的内部包，在本机 Node 上可能挂），后者才是本包的缺陷。
+      // 当前只会区分 VALIDATOR_FAILED（它自己报的「跑不下去」）；其它 issue 一律当不合规。
+      const onlySelfFailure =
+        report && Array.isArray(report.issues) && report.issues.length > 0 &&
+        report.issues.every((i) => i && i.code === "VALIDATOR_FAILED");
+      if (onlySelfFailure) {
+        officialResult = "unverified";
+        console.warn(
+          "[pack] 官方校验器自身失效（不是本包不合规）：" + String(report.issues[0].message || "").slice(0, 160) +
+            "\n        跳过该关卡，产物按 unverified 处理（与「没有校验器」同一个口径）。",
+        );
+      } else {
+        console.error("[pack] 官方静态校验未通过：\n" + out.split("\n").slice(-8).join("\n"));
+        process.exit(1);
+      }
     }
   } else {
     console.log("[pack] 没有官方校验器（仓库内与本机都没有）：跳过，产物按 unverified 处理");

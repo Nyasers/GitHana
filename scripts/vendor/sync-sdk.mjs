@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/sync-sdk.mjs — 把本机宿主的 App SDK 快照同步进 vendor/hana-app-sdk/。
+ * scripts/vendor/sync-sdk.mjs — 把本机宿主的 App SDK 快照同步进 vendor/hana-app-sdk/。
  *
  * ## 为什么是快照而不是「从 npm 装」
  *
@@ -29,10 +29,11 @@
  *   · `THIRD_PARTY_NOTICES.md`（从实装版本与仓库持有的法条原文重生成）：跑 `node scripts/derive/index.mjs`。
  *
  * 用法：
- *   node scripts/sync-sdk.mjs                 # 同步（源自动探测）
- *   node scripts/sync-sdk.mjs --check         # 只校验，有漂移则 exit 1
- *   node scripts/sync-sdk.mjs --source <dir>  # 指定源目录
+ *   node scripts/vendor/sync-sdk.mjs                 # 同步（源自动探测）
+ *   node scripts/vendor/sync-sdk.mjs --check         # 只校验，有漂移则 exit 1
+ *   node scripts/vendor/sync-sdk.mjs --source <dir>  # 指定源目录
  */
+import { ROOT } from "../shared/root.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -40,7 +41,6 @@ import path from "node:path";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const DEST = join(ROOT, "vendor", "hana-app-sdk");
 const HANA_HOME =
   process.env.HANA_HOME || join(process.env.USERPROFILE || process.env.HOME || os.homedir(), ".hanako");
@@ -152,7 +152,7 @@ function main() {
 
   if (check) {
     console.error(`[sync-sdk] 有漂移：${changed.join("、")}`);
-    console.error("  跑 node scripts/sync-sdk.mjs 同步（本机宿主为源）。");
+    console.error("  跑 node scripts/vendor/sync-sdk.mjs 同步（本机宿主为源）。");
     process.exit(1);
   }
 

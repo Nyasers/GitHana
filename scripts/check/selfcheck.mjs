@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/selfcheck.mjs — 零依赖自检（CI 与本地都可跑）。
+ * scripts/check/selfcheck.mjs — 零依赖自检（CI 与本地都可跑）。
  *
  * 官方 creator 的 validate_app / pack_app 不在本仓库（私有），CI 里拿不到；本脚本只做
  * 「不依赖任何外部工具也能判定」的那部分，让 CI 仍有实际门槛，而不是只跑构建：
@@ -18,16 +18,16 @@
  *      但缺了对应域整个不可用（GitHub 请求 / 签名），所以在 CI 这一层拦住。
  *
  * 它不替代官方校验（那套会检查图标可解码、静态资源、隔离启动 smoke 等）。
- * 用法：node scripts/selfcheck.mjs [--platform win32-x64|universal]
+ * 用法：node scripts/check/selfcheck.mjs [--platform win32-x64|universal]
  */
+import { ROOT } from "../shared/root.mjs";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
-import { VENDOR_LAYOUT, VENDOR_COMPONENT } from "../tools/lib/bin.js";
+import { VENDOR_LAYOUT, VENDOR_COMPONENT } from "../../tools/lib/bin.js";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const problems = [];
 const notes = [];
 const rel = (p) => relative(ROOT, p).replace(/\\/g, "/");
@@ -137,7 +137,7 @@ function checkPlatformVendor(platform) {
     const exe = join(ROOT, "vendor", "bin", platform, key, spec.exe);
     if (existsSync(exe)) note(`vendor[${platform}] ${key} 就绪（${spec.version}）`);
     else if (!spec.sha256) note(`vendor[${platform}] ${key} 未内嵌（无声明产物）→ 走宿主 / 系统 PATH`);
-    else fail(`vendor[${platform}] ${key} 缺失：${rel(exe)}（跑 node scripts/fetch-vendor.mjs --platform ${platform} ${key}）`);
+    else fail(`vendor[${platform}] ${key} 缺失：${rel(exe)}（跑 node scripts/vendor/fetch-vendor.mjs --platform ${platform} ${key}）`);
   }
 
   // ── 声明组件 ↔ 查找表一致性 ──
@@ -169,13 +169,13 @@ for (const p of platformsToCheck) checkPlatformVendor(p);
 // 整个不可用（且只在被调用时才暴露）；后两份是入口运行期 import 的共享库，
 // 少了它入口在加载时就报错。所以在 CI 这一层拦住。
 for (const rel of [
-  ["tools/lib/rest.worker.mjs", "GitHub REST 执行体，构建时会平铺到 bin/rest.worker.mjs"],
-  ["tools/lib/gpg.shim.mjs", "签名 shim 源（构建时打包为 bin/gpg.shim.mjs，OpenPGP.js 运行期外置）"],
-  ["tools/lib/git-remote-helper.mjs", "git remote helper 源（构建时打包为 bin/git-remote-helper.mjs，运行期由包装脚本拉起）"],
+  ["entries/rest.worker.mjs", "GitHub REST 执行体，构建时会平铺到 bin/rest.worker.mjs"],
+  ["entries/gpg.shim.mjs", "签名 shim 源（构建时打包为 bin/gpg.shim.mjs，OpenPGP.js 运行期外置）"],
+  ["entries/git-remote-helper.mjs", "git remote helper 源（构建时打包为 bin/git-remote-helper.mjs，运行期由包装脚本拉起）"],
   ["node_modules/openpgp/dist/node/openpgp.min.mjs", "OpenPGP.js 库文件源（构建时原样投影到 bin/openpgp.min.mjs）"],
   ["node_modules/zod/index.js", "zod 库文件源（构建时由 build-entries 打成 bin/zod.min.mjs，app.mjs 运行期外置）"],
-  ["lib/keyring.worker.mjs", "钥匙环 worker 源（构建时原样投到 bin/keyring.worker.mjs，spawn 出去读系统钥匙环）"],
-  ["node_modules/@napi-rs/keyring/package.json", "钥匙环原生包源（构建时投到 bin/node_modules/@napi-rs/keyring，worker 运行期 require）"],
+  ["entries/keyring.worker.mjs", "钥匙环 worker 源（构建时原样投到 bin/keyring.worker.mjs，spawn 出去读系统钥匙环）"],
+  ["node_modules/@napi-rs/keyring/index.js", "钥匙环 JS loader 源（构建时内联进 bin/keyring.worker.mjs，平台包 external）"],
 ]) {
   if (!existsSync(join(ROOT, ...rel[0].split("/")))) {
     fail(`缺 ${rel[0]}（${rel[1]}）`);

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * tools/lib/git-remote-helper.mjs — 自写的 git remote helper（transport = githana）。
+ * entries/git-remote-helper.mjs — 自写的 git remote helper（transport = githana）。
  *
  * ## 它是什么
  *
@@ -99,8 +99,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { openSelfContained } from "../../lib/envelope.js";
-import { readCredentialRow } from "../../lib/db.js";
+import { openSelfContained } from "../lib/envelope.js";
+import { readCredentialRow } from "../lib/db.js";
 
 /** 远端主机与地址前缀：本 helper 只服务 github.com 的 https。 */
 const GITHUB_HOST = "github.com";

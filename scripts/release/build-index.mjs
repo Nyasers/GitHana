@@ -2,11 +2,11 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/build-index.mjs — 从出包产物拼出市场清单 index.v2.json。
+ * scripts/release/build-index.mjs — 从出包产物拼出市场清单 index.v2.json。
  *
  * 为什么需要它：App Creator 的索引构建器（extension-index-build.mjs）只吃 `*.entry.json`——
  * 也就是包工具要同时产出「ZIP + entry 元数据」。官方包工具如此，我们自己出包也必须如此，
- * 否则清单拼不出来。`scripts/pack.mjs` 已负责产出 entry，本脚本负责拼索引。
+ * 否则清单拼不出来。`scripts/release/pack.mjs` 已负责产出 entry，本脚本负责拼索引。
  *
  * ## 一个必须知道的限制：索引模型是"每个版本一个归档"
  *
@@ -16,8 +16,8 @@
  * 放进清单，平台包留在 release 资产里按名取用。要多目标进清单，得先有带平台维度的索引格式。
  *
  * 用法：
- *   node scripts/build-index.mjs --base-url https://github.com/<owner>/<repo>/releases/download/v<ver>
- *   node scripts/build-index.mjs --include win32-x64,universal --out ./index.v2.json
+ *   node scripts/release/build-index.mjs --base-url https://github.com/<owner>/<repo>/releases/download/v<ver>
+ *   node scripts/release/build-index.mjs --include win32-x64,universal --out ./index.v2.json
  *
  * 选项：
  *   --entries <dir>     entry.json 所在目录（默认 <app>/../../build/<id>/releases）
@@ -27,12 +27,12 @@
  *   --include <list>    逗号分隔，挑选哪些 target 的 entry 进清单（默认 universal）
  *   --out <file>        输出路径（默认 <entries>/index.v2.json）
  */
+import { ROOT } from "../shared/root.mjs";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, copyFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HANA_HOME = process.env.HANA_HOME || join(process.env.USERPROFILE || process.env.HOME || "", ".hanako");
 
 function arg(name) {
@@ -81,7 +81,7 @@ function defaultBaseUrl() {
 
 const entriesDir = resolve(arg("--entries") || join(ROOT, "..", "..", "build", manifest.id, "releases"));
 if (!existsSync(entriesDir)) {
-  console.error(`[build-index] entry 目录不存在：${entriesDir}\n  先出包：node scripts/pack.mjs --target universal`);
+  console.error(`[build-index] entry 目录不存在：${entriesDir}\n  先出包：node scripts/release/pack.mjs --target universal`);
   process.exit(1);
 }
 
