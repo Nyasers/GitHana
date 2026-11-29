@@ -764,8 +764,8 @@ GitHub 只在请求认证为 App 且不带自定义 author / committer / 签名�
   `githana-app` 安装到目标仓库。地址写死在 `lib/app-auth.js`；self-host 需要改那个常量并重新
   打包，部署见 `deploy/README.md`。
 - 使用公共签发服务意味着那张 GitHub 用户令牌会发送到 `githana.nyase.ru` 做身份与 push 权限校验：
-  服务运营方（或服务被攻破时）可以拿它代你调用 GitHub。服务端代码就在 `deploy/` 里，自建即可
-  完全避开这个信任假设；签发地址只接受 https（回环地址除外）。
+  服务运营方（或服务被攻破时）可以拿它代你调用 GitHub。服务端代码就在 `deploy/`（容器）与
+  `worker/`（Workers）里，自建即可完全避开这个信任假设；签发地址只接受 https（回环地址除外）。
 - App 需已安装到目标仓库且有 `Contents: write`；
 - 本地分支必须与远端 tip 一致，否则拒绝（避免把远端历史改成分叉）；
 - 变更取自 index（传 `paths` 时先 `git add`，不传就用已暂存内容），上传 blob 后以 App 身份建

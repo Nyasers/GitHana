@@ -1,11 +1,11 @@
-# GitHana 令牌签发服务
+# GitHana 令牌签发服务（容器版）
 
 GitHub App 的私钥只属于 App owner。把它放在一台服务器上，由容器内的签发服务换取
 installation token（1 小时有效），客户端只拿令牌、永远不见私钥。
 
 官方公共实例是 `https://githana.nyase.ru`，GitHana 默认就用它：用户只需把 `githana-app`
-安装到目标仓库，不需要建 App、不需要部署、也不需要配置任何 secret。下面的部署步骤是给
-self-host 的人看的，也是在维护那个公共实例时用的。
+安装到目标仓库，不需要建 App、不需要部署、也不需要配置任何 secret。那个公共实例由 `worker/`
+下的 Workers 形态承载；本目录的容器版用于 self-host。
 
 部署形态：
 
