@@ -762,10 +762,10 @@ GitHub 只在请求认证为 App 且不带自定义 author / committer / 签名�
 - 私钥只放在公共签发服务上：客户端默认用 `https://githana.nyase.ru`，不需要配置；服务端用用户的
   GitHub 令牌验明身份、校验他对目标仓库有 push 权限，再签发 installation token。每个用户只需把
   `githana-app` 安装到目标仓库。地址写死在 `lib/app-auth.js`；self-host 需要改那个常量并重新
-  打包，部署见 `deploy/README.md`。
+  打包，然后把 `worker/` 部署到自己的 Cloudflare 账号（见 `worker/README.md`）。
 - 使用公共签发服务意味着那张 GitHub 用户令牌会发送到 `githana.nyase.ru` 做身份与 push 权限校验：
-  服务运营方（或服务被攻破时）可以拿它代你调用 GitHub。服务端代码就在 `deploy/`（容器）与
-  `worker/`（Workers）里，自建即可完全避开这个信任假设；签发地址只接受 https（回环地址除外）。
+  服务运营方（或服务被攻破时）可以拿它代你调用 GitHub。服务端代码就在 `worker/` 里，部署到
+  自己的 Cloudflare 账号即可完全避开这个信任假设；签发地址只接受 https（回环地址除外）。
 - App 需已安装到目标仓库且有 `Contents: write`；
 - 本地分支必须与远端 tip 一致，否则拒绝（避免把远端历史改成分叉）；
 - 变更取自 index（传 `paths` 时先 `git add`，不传就用已暂存内容），上传 blob 后以 App 身份建
@@ -773,7 +773,7 @@ GitHub 只在请求认证为 App 且不带自定义 author / committer / 签名�
   系统（宿主权限模型只给 App 自己的目录读写权，用户仓库不一定在里面）；
 - 完成后本地分支快进（fetch + merge --ff-only）；`details.verified` 回报 GitHub 的验证结果。
 
-`amend` / `allowEmpty` 在 API 通道不支持。代签链路在 `lib/app-auth.js`（向签发服务换 installation token，进程内缓存）；签发服务在 `deploy/githana-token-server.mjs`。客户端不需要额外共享密钥。
+`amend` / `allowEmpty` 在 API 通道不支持。代签链路在 `lib/app-auth.js`（向签发服务换 installation token，进程内缓存）；签发服务在 `worker/src/index.mjs`。客户端不需要额外共享密钥。
 
 同一份 installation token 也用于评论与 App 身份的 PR：`githana_pr(action="comment")` 与
 `githana_issue(action="comment")` 按设置页的「评论」身份发言，默认 `githana-app[bot]`；

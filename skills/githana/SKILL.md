@@ -147,7 +147,7 @@ through the Git Data API instead:
 - the token issuer is the fixed public service (`ISSUER_URL` in `lib/app-auth.js`); the client
   authenticates with the signed-in GitHub user token, and the issuer checks push permission on the
   target repository before issuing a token. The App key lives only on the issuer
-  (`deploy/githana-token-server.mjs`);
+  (`worker/src/index.mjs`, run as a Cloudflare Worker);
 - the App must be installed on the repository with `Contents: write`;
 - the local branch must already equal the remote tip, otherwise the call is refused to avoid forking;
 - changes are read from the index (the `paths` are `git add`ed first; without `paths` the staged
