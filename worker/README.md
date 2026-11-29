@@ -20,7 +20,7 @@ GitHub 令牌换 1 小时有效的 installation token；`GET /identity` 取 bot 
 - 私钥来自 Worker 变量 `GITHUB_APP_KEY`（PEM），不是文件。
 - 令牌缓存与登录缓存是 isolate 内的：冷启动、扩容、多节点各自重建。未命中就重新签发，正确性不受影响，只是向 GitHub 多签几次。
 - 限流优先用 `RATE_LIMITER` 绑定（Cloudflare 按节点分别计数，不是全球严格）；没有绑定时回落到 isolate 内固定窗口 120 次/分钟。
-- 没有监听地址、端口与信号处理，`/health` 就是给探针用的。
+- 没有监听地址、端口与信号处理；探针用 `GET /identity`（公开信息，不碰私钥）。
 
 ## 环境变量
 

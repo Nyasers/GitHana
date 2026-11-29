@@ -6,7 +6,7 @@
  *
  * 契约由客户端（lib/app-auth.js）与 test/issuer.test.mjs 固定：
  *   · POST /token 带用户 GitHub 令牌，换 1 小时有效的 installation token；
- *   · GET /identity 取 bot 身份（公开信息）；GET /health 给探针；其余路径 302 到仓库页；
+ *   · GET /identity 取 bot 身份（公开信息，兼作探针）；其余路径 302 到仓库页；
  *   · 安全边界：私钥不出服务，每次签发都用用户令牌验明身份并校对目标仓库的 push 权限。
  *
  * 宿主相关的取舍：
@@ -310,8 +310,7 @@ export function createIssuer() {
     const cfg = settings(env);
     const { pathname } = new URL(request.url);
 
-    if (request.method === "GET" && (pathname === "/health" || pathname === "/healthz")) return json(200, { ok: true });
-    // bot 身份是公开信息（不等于凭据），客户端本地提交写 CoA 时需要。
+    // bot 身份是公开信息（不等于凭据），客户端本地提交写 CoA 时需要；也是这个服务唯一不碰私钥的 GET。
     if (request.method === "GET" && pathname === "/identity") {
       return json(200, { login: cfg.bot.login, name: cfg.bot.name, email: cfg.bot.email, app_id: cfg.appId });
     }
