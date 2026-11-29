@@ -5,8 +5,7 @@
  * worker/wrangler.jsonc — worker/ 下这个签发服务的部署配置。
  *
  * 私钥不在这个文件里：用 `wrangler secret put GITHUB_APP_KEY` 写进 Worker 变量。
- * 域名也不在这里：现役的 githana.nyase.ru 还挂在 Cloudflare Tunnel 上，切成 Worker 时要
- * 先删掉那条 Public Hostname，再打开下面的 routes 段。
+ * 域名在最下面的 routes 段：Custom Domain，证书由 Cloudflare 自动签。
  *
  * 部署：由 Cloudflare Workers Builds 从仓库直接构建（根目录 `worker`，构建命令留空，
  * 部署命令用面板默认值）。本地只用 `npx wrangler dev` 调试，不从本地推生产。
@@ -45,8 +44,8 @@
       "namespace_id": "1001",
       "simple": { "limit": 120, "period": 60 }
     }
-  ]
+  ],
 
-  // 切域名时打开：Tunnel 那条 Public Hostname 必须先删，否则这里的记录与 CNAME 冲突。
-  // "routes": [{ "pattern": "githana.nyase.ru", "custom_domain": true }]
+  // 换 hostname 时先把旧记录清空（Tunnel 的 Public Hostname 或旧 DNS），否则会与 CNAME 冲突。
+  "routes": [{ "pattern": "githana.nyase.ru", "custom_domain": true }]
 }

@@ -4,18 +4,20 @@
 /**
  * worker/src/index.mjs — GitHub App installation token 签发服务，Cloudflare Workers 形态。
  *
- * 与 deploy/githana-token-server.mjs 同一份契约：端点、状态码、请求与响应字段、安全边界逐条对齐，
- * 客户端不需要知道请求落在容器还是 Worker 上。差别只在宿主能力：
+ * 契约由客户端（lib/app-auth.js）与 test/issuer.test.mjs 固定：
+ *   · POST /token 带用户 GitHub 令牌，换 1 小时有效的 installation token；
+ *   · GET /identity 取 bot 身份（公开信息）；GET /health 给探针；其余路径 302 到仓库页；
+ *   · 安全边界：私钥不出服务，每次签发都用用户令牌验明身份并校对目标仓库的 push 权限。
  *
- *   · 私钥来自 Worker 变量（GITHUB_APP_KEY），不再是只读挂载的文件；
+ * 宿主相关的取舍：
+ *   · 私钥来自 Worker 变量（GITHUB_APP_KEY），不是文件；
  *   · 只有 fetch 入口，没有监听地址、端口与信号处理；
  *   · 令牌缓存与登录缓存是 isolate 内的，冷启动或多节点各自重建——只影响向 GitHub 签发的次数，
  *     不影响正确性（未命中就重签）；
  *   · 限流优先用 RATE_LIMITER 绑定（按 Cloudflare 节点分别计数），未绑定时回落到 isolate 内固定窗口。
  *
- * 环境变量：与 deploy/README.md 同一张表，去掉 APP_KEY_FILE / PORT / BIND_HOST。
- *   GITHUB_APP_KEY  GITHUB_APP_ID  ALLOWED_LOGINS  ALLOWED_OWNERS  REQUIRE_PUSH
- *   REDIRECT_URL     BOT_LOGIN       BOT_NAME       BOT_EMAIL
+ * 环境变量：GITHUB_APP_KEY（私钥 PEM，必须）、GITHUB_APP_ID、ALLOWED_LOGINS、ALLOWED_OWNERS、
+ * REQUIRE_PUSH、REDIRECT_URL、BOT_LOGIN、BOT_NAME、BOT_EMAIL。
  */
 import { createHash, createPrivateKey, sign } from "node:crypto";
 
