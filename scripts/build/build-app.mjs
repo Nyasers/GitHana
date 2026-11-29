@@ -263,12 +263,12 @@ async function main() {
     log(`vendor/bin/ 不存在：本平台（${hostKey}）声明里没有可校验的内嵌组件（二进制走宿主 / 系统 PATH）`);
   }
 
-  // 2c) 钥匙环：JS 内联进 worker 产物，二进制按平台投到 bin/node_modules/。
+  // 2c) 钥匙环：worker 产物 + JS loader + 平台二进制，三样都要在。
   //     钥匙环读写只能在子进程里做（AppHost 主进程权限模型下 require 原生 addon 失败，实测
-  //     "Cannot find native binding"）。@napi-rs/keyring 的 JS 部分只是一份 NAPI-RS 生成的
-  //     loader，由 build-entries 内联进 bin/keyring.worker.mjs（平台包已 external 掉）；这里
-  //     只把**平台二进制包**投到 bin/node_modules/@napi-rs/，让产物的 createRequire 从 bin/
-  //     起解析得到。
+  //     "Cannot find native binding"）。worker 用 createRequire(import.meta.url) 动态 require
+  //     @napi-rs/keyring 这份 NAPI-RS loader：动态 require 打包器**不会内联**（产物里保留成
+  //     e(import.meta.url)("@napi-rs/keyring")），所以 loader 必须随包放在 bin/node_modules/，
+  //     平台 .node 再由 loader 从同一位置解析。
   {
     if (!existsSync(join(DIST, "bin", "keyring.worker.mjs"))) {
       console.error("[build-app] build-entries 没有产出 bin/keyring.worker.mjs");
@@ -311,7 +311,21 @@ async function main() {
     }
     const destNmDir = join(DIST, "bin", "node_modules", "@napi-rs");
     mkdirSync(destNmDir, { recursive: true });
-    total += 1; // @napi-rs/keyring 包本身
+
+    // loader 的三个运行期文件随包（index.js 是真正的 loader，keytar.js 是它的兼容层，
+    // package.json 供 require 解析与版本校验）。类型声明与 README 不随包。
+    const LOADER_FILES = ["package.json", "index.js", "keytar.js"];
+    const destLoaderDir = join(destNmDir, "keyring");
+    mkdirSync(destLoaderDir, { recursive: true });
+    for (const name of LOADER_FILES) {
+      const from = join(keyringCore, name);
+      if (!existsSync(from)) {
+        console.error("[build-app] @napi-rs/keyring 缺 " + name + "（跑 pnpm install）");
+        process.exit(1);
+      }
+      cpSync(from, join(destLoaderDir, name));
+      total += 1;
+    }
 
     // 要随包的平台集：`GITHANA_KEYRING_PLATFORMS`（逗号分隔）决定，缺省只装构建机自己那个。
     // pack --target universal 时会点名全部目标平台——各平台的 .node 都能在同一个 runner 上装齐
@@ -355,7 +369,7 @@ async function main() {
     const wantedPkgs = new Set(platforms.map((p) => KEYRING_PLATFORM_PKG[p]).filter(Boolean));
     const missingPlatforms = declared.filter((p) => !wantedPkgs.has(p.replace("@napi-rs/", "")));
     log(
-      "bin/node_modules 就位（JS loader 已内联进 worker，这里只有平台二进制）：" + placed.join("、") +
+      "bin/node_modules 就位（@napi-rs/keyring loader 随包 + 平台二进制）：" + placed.join("、") +
         (missingPlatforms.length ? "；本次未随包：" + missingPlatforms.join(", ") : ""),
     );
   }

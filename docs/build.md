@@ -188,6 +188,34 @@ LightningCSS **都不会碰字符串内部**，所以它成了产线外的孤儿
 另外 `pack` 的 ZIP 用 deflate **level 9**（node:zlib）。对已压过的 JS 收益很小（实测 level 6→9
 在单平台包上只省 3.2 KB / 0.18%），真正的体积大头是预编译的 `.node` 与 rspack 产物，它们本来就压不动。
 
+## 验收点：必须装在安装位上
+
+钥匙环那条链不能「在仓库里跑通就算过」。`entries/keyring.worker.mjs` 用
+`createRequire(import.meta.url)` 动态 require `@napi-rs/keyring`，而 Node 会**向上逐级找 node_modules**：
+在 `dist/bin/` 里跑会命中仓库根的 `node_modules/@napi-rs/keyring`，于是本机测试通过、装机后失败。
+
+193cbc5 就载在这里：那次把 loader 当成「已内联进 worker」而移出了交付面，而 `dist/bin` 的验证
+被仓库根依赖兜住。同一份产物在两个位置的结果：
+
+```
+仓库内 dist/bin  → {"ok":true,"value":"…"}        ← 假阳性，向上命中了仓库根 node_modules
+安装位 bin/      → {"ok":false,"kind":"native_binding_unavailable",…}
+```
+
+所以验收一律在安装位：
+
+```bash
+cd $HOME/.hanako/apps/githana/bin        # Windows: H:\.hanako\apps\githana\bin
+echo '{"op":"get","service":"hana-githana","account":"kek"}' | node keyring.worker.mjs
+# 期望 {"ok":true,"value":"…"}；失败会是 kind=native_binding_unavailable
+```
+
+随后 `/api/apps/githana/routes/status` 的 `tokenConfigured` 应为 `true`，设置页显示已连接。
+
+门禁只挡一半：`scripts/check/check-packaging.mjs`（在 `check:all` 里）断言
+`dist/bin/node_modules/@napi-rs/keyring/package.json` 存在，挡住「又一次把 loader 移出去」；
+它挡不住「文件在但解析不到」，那一半只能靠安装位实测。
+
 ## 脚本组织
 
 `scripts/` 按域分目录，**根不直接放脚本**（与 DSHana 同形）：
