@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Nyasers
+
+/**
+ * worker/wrangler.jsonc — worker/ 下这个签发服务的部署配置。
+ *
+ * 私钥不在这个文件里：用 `wrangler secret put GITHUB_APP_KEY` 写进 Worker 变量。
+ * 域名也不在这里：现役的 githana.nyase.ru 还挂在 Cloudflare Tunnel 上，切成 Worker 时要
+ * 先删掉那条 Public Hostname，再打开下面的 routes 段。
+ *
+ * 部署：由 Cloudflare Workers Builds 从仓库直接构建（根目录 `worker`，构建命令留空，
+ * 部署命令用面板默认值）。本地只用 `npx wrangler dev` 调试，不从本地推生产。
+ */
+{
+  "name": "githana",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // 签发服务不落盘、不排队，一次请求最多 4 次出站调用；开日志查异常用。
+  // 形状与面板生成的一致（顶层的 "enabled": true 已不被识别）。
+  "observability": {
+    "logs": { "enabled": true, "head_sampling_rate": 1, "invocation_logs": true, "persist": true },
+    "traces": { "enabled": true, "head_sampling_rate": 1, "persist": true },
+    "issue_detection": { "enabled": true }
+  },
+
+  "vars": {
+    "GITHUB_APP_ID": "5271075",
+    "REQUIRE_PUSH": "true",
+    "REDIRECT_URL": "https://github.com/Nyasers/GitHana"
+    // 可选收紧（默认不限，真正的边界是 push 校验与 App 安装范围）：
+    // "ALLOWED_LOGINS": "Nyasers",
+    // "ALLOWED_OWNERS": "Nyasers",
+    // "BOT_LOGIN": "githana-app[bot]",
+    // "BOT_NAME": "githana-app[bot]",
+    // "BOT_EMAIL": "340878445+githana-app[bot]@users.noreply.github.com"
+  },
+
+  // 按 Cloudflare 节点分别计数：挡得住单点刷接口，挡不住多地区的分布式猜解。
+  // 要全局严格计数就换成单例 Durable Object。
+  "ratelimits": [
+    {
+      "name": "RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": { "limit": 120, "period": 60 }
+    }
+  ]
+
+  // 切域名时打开：Tunnel 那条 Public Hostname 必须先删，否则这里的记录与 CNAME 冲突。
+  // "routes": [{ "pattern": "githana.nyase.ru", "custom_domain": true }]
+}

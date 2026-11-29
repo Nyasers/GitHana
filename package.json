@@ -19,7 +19,8 @@
     "sync:sdk": "node scripts/sync-sdk.mjs",
     "sync:app-tools": "node scripts/sync-app-tools.mjs",
     "install:local": "node scripts/dev/install-local.mjs",
-    "probe:host": "node scripts/probe/host-surface.mjs"
+    "probe:host": "node scripts/probe/host-surface.mjs",
+    "test:worker": "node --test worker/test/"
   },
   "devDependencies": {
     "@rspack/core": "^2.3.4",
