@@ -74,13 +74,9 @@ function tokenRequest(options = {}) {
   });
 }
 
-test("health 与 identity 是公开的，其余路径 302 到仓库页", async () => {
+test("identity 是公开的，其余路径（包括旧的 health）302 到仓库页", async () => {
   const issuer = createIssuer();
   const base = env();
-
-  const health = await issuer.fetch(new Request("https://issuer.test/health"), base);
-  assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), { ok: true });
 
   const identity = await issuer.fetch(new Request("https://issuer.test/identity"), base);
   assert.equal(identity.status, 200);
@@ -91,9 +87,11 @@ test("health 与 identity 是公开的，其余路径 302 到仓库页", async (
     app_id: "5271075",
   });
 
-  const other = await issuer.fetch(new Request("https://issuer.test/robots.txt"), base);
-  assert.equal(other.status, 302);
-  assert.equal(other.headers.get("location"), "https://github.com/Nyasers/GitHana");
+  for (const path of ["robots.txt", "health", "healthz"]) {
+    const other = await issuer.fetch(new Request("https://issuer.test/" + path), base);
+    assert.equal(other.status, 302, path);
+    assert.equal(other.headers.get("location"), "https://github.com/Nyasers/GitHana", path);
+  }
 });
 
 test("/token 只接 POST，缺令牌 401", async () => {
