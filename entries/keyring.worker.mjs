@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * lib/keyring.worker.mjs — 系统钥匙环的 JSON 行协议 worker（一次一进程，不常驻）。
+ * entries/keyring.worker.mjs — 系统钥匙环的 JSON 行协议 worker（一次一进程，不常驻）。
  *
  * ## 为什么要有这个子进程
  *

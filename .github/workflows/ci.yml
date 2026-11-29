@@ -41,8 +41,8 @@ jobs:
 
       - name: Rebuild vendored runtimes
         run: |
-          node scripts/fetch-vendor.mjs --platform linux-x64
-          node scripts/fetch-vendor.mjs --platform linux-x64 --check
+          node scripts/vendor/fetch-vendor.mjs --platform linux-x64
+          node scripts/vendor/fetch-vendor.mjs --platform linux-x64 --check
 
       # 与本地同一条链：白名单组装交付树 dist/ + 结构自检
       # （manifest / 全部服务端 JS 语法 / vendor 就绪性）。dist/ 与 ui/dist/ 不入库，现场生成。

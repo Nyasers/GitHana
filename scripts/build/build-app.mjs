@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/build-app.mjs — 组装 App 交付树 dist/（仓库根）。
+ * scripts/build/build-app.mjs — 组装 App 交付树 dist/（仓库根）。
  *
  * ## 为什么要有这一层
  *
@@ -46,8 +46,8 @@
  * 目录：法条与它描述的组件同处一份，读的人不必在两处对照。
  *
  * 不含：scripts/（开发件）、根上的 app.js / lib/ / tools/（已 bundle 进 bin/app.mjs，
- * 但 spawn 出去的独立入口例外：tools/lib/gpg.shim.mjs、tools/lib/rest.worker.mjs 与
- * tools/lib/git-remote-helper.mjs 均由 build-entries.mjs 打包为 bin/*.mjs，见下）、
+ * 但 spawn 出去的独立入口例外：entries/gpg.shim.mjs、entries/rest.worker.mjs 与
+ * entries/git-remote-helper.mjs 均由 build-entries.mjs 打包为 bin/*.mjs，见下）、
  * 以及两份库文件（bin/openpgp.min.mjs 与 bin/zod.min.mjs）：openpgp 从上游 npm dist 原样拷入，
  * 由本脚本从 node_modules/openpgp/dist/node/ 投影进来，并以 npm 包的 integrity 断言字节一致；
  * zod 由 build-entries.mjs 从 node_modules/zod 打成单文件，本脚本只断言它在位并报体积。
@@ -59,15 +59,16 @@
  *
  * dist/ 是构建产出，不入 git（见 .gitignore）。每轮整体清空重建，避免上一轮的残留被当成产物。
  *
- * 用法：node scripts/build-app.mjs
+ * 用法：node scripts/build/build-app.mjs
  */
+import { ROOT } from "../shared/root.mjs";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { minifyFileInPlace } from "./minify-static.mjs";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const DIST = join(ROOT, "dist");
 
 /** 交付件白名单：**只有**列在这里的东西会进包。 */
@@ -91,9 +92,9 @@ const rel = (p) => relative(ROOT, p).replace(/\\/g, "/");
 
 /** 跑一个构建脚本（同目录下的 .mjs）；失败即退出。 */
 function runBuild(script, failMessage) {
-  const p = join(ROOT, "scripts", script);
+  const p = join(ROOT, "scripts", "build", script);
   if (!existsSync(p)) {
-    console.error(`[build-app] 找不到 scripts/${script}`);
+    console.error(`[build-app] 找不到 scripts/build/${script}`);
     process.exit(1);
   }
   try {
@@ -121,7 +122,7 @@ function copyInto(from, to) {
   return n;
 }
 
-function main() {
+async function main() {
   // 0) 清空重建：dist/ 是产出，每轮整体重来，避免残留混进产物。
   //    必须在调构建脚本**之前**清：现在是构建脚本直接写 dist/（不再经 build/ 中转），
   //    清晚了一步就会把刚构好的产物抹掉。
@@ -129,9 +130,9 @@ function main() {
   mkdirSync(DIST, { recursive: true });
 
   // 1) 构建设置页产物（ui/src → dist/ui/）、服务端单入口（app.js → dist/bin/app.mjs）
-  //    与签名 shim（tools/lib/gpg.shim.mjs → dist/bin/gpg.shim.mjs）。
+  //    与签名 shim（entries/gpg.shim.mjs → dist/bin/gpg.shim.mjs）。
   //    三个脚本都**直接写交付树**——交付面就是它们的产物落点，中间那一层没有存在理由。
-  log("构建设置页产物（ui/src/settings.jsx → dist/ui/settings.bundle.*）…");
+  log("构建设置页产物（ui/src/settings.tsx → dist/ui/settings.bundle.*）…");
   runBuild("build-ui.mjs", "设置页构建失败");
   log("构建服务端单入口（app.js → dist/bin/app.mjs）…");
   runBuild("build-server.mjs", "服务端构建失败");
@@ -233,7 +234,7 @@ function main() {
   if (declaredMissing.length) {
     console.error(
       `[build-app] 本机平台声明了却未就绪的内嵌组件：${declaredMissing.join("、")}\n` +
-        `           跑 node scripts/fetch-vendor.mjs --platform ${hostKey} 重建内嵌运行时。`,
+        `           跑 node scripts/vendor/fetch-vendor.mjs --platform ${hostKey} 重建内嵌运行时。`,
     );
     process.exit(1);
   }
@@ -262,20 +263,17 @@ function main() {
     log(`vendor/bin/ 不存在：本平台（${hostKey}）声明里没有可校验的内嵌组件（二进制走宿主 / 系统 PATH）`);
   }
 
-  // 2c) 钥匙环 worker + @napi-rs/keyring 原生模块随包。
+  // 2c) 钥匙环：worker 产物 + JS loader + 平台二进制，三样都要在。
   //     钥匙环读写只能在子进程里做（AppHost 主进程权限模型下 require 原生 addon 失败，实测
-  //     "Cannot find native binding"），所以 lib/keyring.worker.mjs 原样投到 bin/（不打包：它只
-  //     依赖 node 内置 + 一个原生包，打包器反而会把原生 require 卷进来），@napi-rs/keyring 包与
-  //     平台二进制投到 bin/node_modules/，让 worker 的 createRequire 从 bin/ 起就解析到它们。
-  //     与 openpgp.min.mjs 的投影同形（源在 node_modules，产物落在 bin/）。
+  //     "Cannot find native binding"）。worker 用 createRequire(import.meta.url) 动态 require
+  //     @napi-rs/keyring 这份 NAPI-RS loader：动态 require 打包器**不会内联**（产物里保留成
+  //     e(import.meta.url)("@napi-rs/keyring")），所以 loader 必须随包放在 bin/node_modules/，
+  //     平台 .node 再由 loader 从同一位置解析。
   {
-    const workerSrc = join(ROOT, "lib", "keyring.worker.mjs");
-    if (!existsSync(workerSrc)) {
-      console.error("[build-app] 缺 lib/keyring.worker.mjs（钥匙环 worker 源）");
+    if (!existsSync(join(DIST, "bin", "keyring.worker.mjs"))) {
+      console.error("[build-app] build-entries 没有产出 bin/keyring.worker.mjs");
       process.exit(1);
     }
-    copyInto(workerSrc, join(DIST, "bin", "keyring.worker.mjs"));
-    total += 1;
 
     // 在 node_modules 里定位一个包目录：兼容 pnpm（.pnpm/<name>@ver/node_modules/<name>）与扁平
     // （node_modules/<name>）两种布局。pnpm 里平台包不 hoist 到顶层 @napi-rs/，只能从 .pnpm 找。
@@ -313,8 +311,21 @@ function main() {
     }
     const destNmDir = join(DIST, "bin", "node_modules", "@napi-rs");
     mkdirSync(destNmDir, { recursive: true });
-    cpSync(keyringCore, join(destNmDir, "keyring"), { recursive: true, dereference: true });
-    total += 1; // @napi-rs/keyring 包本身
+
+    // loader 的三个运行期文件随包（index.js 是真正的 loader，keytar.js 是它的兼容层，
+    // package.json 供 require 解析与版本校验）。类型声明与 README 不随包。
+    const LOADER_FILES = ["package.json", "index.js", "keytar.js"];
+    const destLoaderDir = join(destNmDir, "keyring");
+    mkdirSync(destLoaderDir, { recursive: true });
+    for (const name of LOADER_FILES) {
+      const from = join(keyringCore, name);
+      if (!existsSync(from)) {
+        console.error("[build-app] @napi-rs/keyring 缺 " + name + "（跑 pnpm install）");
+        process.exit(1);
+      }
+      cpSync(from, join(destLoaderDir, name));
+      total += 1;
+    }
 
     // 要随包的平台集：`GITHANA_KEYRING_PLATFORMS`（逗号分隔）决定，缺省只装构建机自己那个。
     // pack --target universal 时会点名全部目标平台——各平台的 .node 都能在同一个 runner 上装齐
@@ -358,26 +369,20 @@ function main() {
     const wantedPkgs = new Set(platforms.map((p) => KEYRING_PLATFORM_PKG[p]).filter(Boolean));
     const missingPlatforms = declared.filter((p) => !wantedPkgs.has(p.replace("@napi-rs/", "")));
     log(
-      "bin/node_modules 就位：@napi-rs/keyring + " + placed.join("、") +
+      "bin/node_modules 就位（@napi-rs/keyring loader 随包 + 平台二进制）：" + placed.join("、") +
         (missingPlatforms.length ? "；本次未随包：" + missingPlatforms.join(", ") : ""),
     );
   }
 
   // 3) ui/：只放壳页与构建产物，**不放源码**（ui/src/ 是源，不属于交付面）。
-  //    产物由 build-ui 直接写 dist/ui/（平铺）；这里只拷壳页与做断言。
-  const uiSrcHtml = join(ROOT, "ui", "settings.html");
+  //    三件（壳页 + 两个产物）都由 build-ui 写入，这里只做断言——壳页的内联块也是它的产物。
   const uiOutDir = join(DIST, "ui");
-  if (!existsSync(uiSrcHtml)) {
-    console.error("[build-app] 缺 ui/settings.html");
-    process.exit(1);
-  }
-  for (const name of ["settings.bundle.js", "settings.bundle.css"]) {
+  for (const name of ["settings.html", "settings.bundle.js", "settings.bundle.css"]) {
     if (!existsSync(join(uiOutDir, name))) {
-      console.error(`[build-app] 缺设置页产物 dist/ui/${name}`);
+      console.error(`[build-app] 缺设置页产物 dist/ui/${name}（build-ui 未产出）`);
       process.exit(1);
     }
   }
-  total += copyInto(uiSrcHtml, join(uiOutDir, "settings.html"));
   log("ui/ 就位（settings.html + 产物平铺；不含 ui/src/）");
 
   // 4) 断言：交付树里绝不能出现源码与开发件。
@@ -404,6 +409,20 @@ function main() {
     "releases",
     "dist-extensions",
   ];
+  // 2e) 静态件压缩：不经打包器的那几件。壳页与它的内联块由 build-ui 自己压，不在这里重复。
+  //     失败即退出（fail-closed）——交出一个坏页面比交出一个大文件糟得多。
+  for (const relPath of ["manifest.json", "bin/keyring.worker.mjs"]) {
+    const abs = join(DIST, relPath);
+    if (!existsSync(abs)) continue;
+    try {
+      const r = await minifyFileInPlace(abs, { display: relPath });
+      if (r) log(`静态件压缩 ${relPath}：${r.before} → ${r.after} 字节`);
+    } catch (e) {
+      console.error(`[build-app] 静态件压缩失败（${relPath}）：` + String((e && e.message) || e));
+      process.exit(1);
+    }
+  }
+
   const leaked = FORBIDDEN.filter((p) => existsSync(join(DIST, p)));
   if (leaked.length) {
     console.error(`[build-app] 交付树里出现了不该有的路径：${leaked.join("、")}`);
@@ -423,7 +442,19 @@ function main() {
     process.exit(1);
   }
 
-  log(`完成：${rel(DIST)} 共 ${total} 个文件（白名单交付面，pack 从这里出包）`);
+  // 计数用**实际落盘的文件数**：上面的 total 记的是「拷贝动作次数」，目录展开后不等于文件数
+  // （一个目录里的 25 个文件只算 1 次）。日志里的数字要能拿去对账，所以这里走真磁盘。
+  const distFiles = readdirSync(DIST, { recursive: true }).filter((p) => {
+    try {
+      return statSync(join(DIST, p)).isFile();
+    } catch {
+      return false;
+    }
+  }).length;
+  log(`完成：${rel(DIST)} 共 ${distFiles} 个文件（白名单交付面，pack 从这里出包）`);
 }
 
-main();
+main().catch((e) => {
+  console.error("[build-app] 未预期的错误：" + String((e && e.message) || e));
+  process.exit(1);
+});

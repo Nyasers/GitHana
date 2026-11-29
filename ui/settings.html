@@ -9,7 +9,7 @@
 <!--
   设置页壳（contributes.settings.ui.route = /settings.html）。
 
-  页面本体由 React 渲染（ui/src/settings.jsx → 构建产物 settings.bundle.js，与本页平铺同层），
+  页面本体由 React 渲染（ui/src/settings.tsx → 构建产物 settings.bundle.js，与本页平铺同层），
   用的是宿主组件 @hana/app-sdk/components（AppUiProvider / SettingsPage / …），
   所以这里是空壳：一个 #root 容器 + 两个产物引用。
   产物与源码分开：ui/src/ 是源，同级打包产物是构建物（两者都随包，但只有后者在交付面里）。

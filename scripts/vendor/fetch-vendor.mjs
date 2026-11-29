@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * scripts/fetch-vendor.mjs — 按平台重建内嵌运行时（零第三方依赖）。
+ * scripts/vendor/fetch-vendor.mjs — 按平台重建内嵌运行时（零第三方依赖）。
  *
  * 来源与校验全部来自 vendor/sources.json（声明式）：本脚本只负责
  * 「选平台 → 下载 → sha256 校验 → 解压 → 规整成 bin.js 认得的树 → 验证 exe 存在」。
@@ -20,22 +20,22 @@
  *
  * **当前 sources.json 里没有任何组件**（无内嵌二进制：签名走纯 JS、git 用宿主那份），
  * 所以本脚本在正常仓态下是空操作。解压分支（targz / zip）保留供将来需要内嵌二进制时复用；
- * 解包由 `scripts/lib/archive.mjs` 用 node:zlib 完成，不依赖系统的 tar / unzip。
+ * 解包由 `scripts/shared/archive.mjs` 用 node:zlib 完成，不依赖系统的 tar / unzip。
  *
  * 用法：
- *   node scripts/fetch-vendor.mjs                      # 当前平台全量
- *   node scripts/fetch-vendor.mjs <组件>                # 只补某组件
- *   node scripts/fetch-vendor.mjs --platform linux-x64 # 指定平台条目（跨平台准备）
- *   node scripts/fetch-vendor.mjs --check              # 只校验（不下载）
+ *   node scripts/vendor/fetch-vendor.mjs                      # 当前平台全量
+ *   node scripts/vendor/fetch-vendor.mjs <组件>                # 只补某组件
+ *   node scripts/vendor/fetch-vendor.mjs --platform linux-x64 # 指定平台条目（跨平台准备）
+ *   node scripts/vendor/fetch-vendor.mjs --check              # 只校验（不下载）
  */
 
+import { ROOT } from "../shared/root.mjs";
 import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readTarGz, readZip } from "./lib/archive.mjs";
+import { readTarGz, readZip } from "../shared/archive.mjs";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCES = join(ROOT, "vendor", "sources.json");
 const CACHE_DIR = join(ROOT, ".tmp", "vendor-dl");
 
@@ -118,7 +118,7 @@ function flattenIfNested(destRoot, exeRel) {
 /**
  * 解压（按 extract 类型分派）。targz / zip 为当前保留的两种；NSIS（7z-bin）已随 gnupg 一起移除。
  *
- * 解包走 `scripts/lib/archive.mjs`（node:zlib），不再 spawn tar/unzip：外部命令在 Linux CI 上未必有
+ * 解包走 `scripts/shared/archive.mjs`（node:zlib），不再 spawn tar/unzip：外部命令在 Linux CI 上未必有
  * （unzip），且 Windows 的 bsdtar 与 Linux 的 GNU tar 参数方言不同——原生实现让两种包在任一平台一致。
  * 保留条目相对包根的路径层级；不还原权限位/符号链接（现有消费方都不依赖）。
  */
@@ -262,7 +262,7 @@ function check(platform, components) {
       log("未内嵌", key, `（${platform} 无声明产物）`, "→ 走宿主 / 系统 PATH");
     } else {
       allOk = false;
-      log("缺失", key, rel(exePath), `（运行 node scripts/fetch-vendor.mjs --platform ${platform} ${key} 补全）`);
+      log("缺失", key, rel(exePath), `（运行 node scripts/vendor/fetch-vendor.mjs --platform ${platform} ${key} 补全）`);
     }
   }
   process.exitCode = allOk ? 0 : 1;

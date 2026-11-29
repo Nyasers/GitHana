@@ -222,7 +222,7 @@ whole check-run set on the PR head (GitHub App checks such as CodeRabbit include
 | `create` | Create a new issue | `title` required; `body` / `labels` / `assignees` |
 | `edit` | Change title / body / labels / assignees / milestone | `issueNumber` required; `labels` (whole replacement) is mutually exclusive with `addLabels` / `removeLabels` |
 | `comment` | Add a comment to an issue | `body` required; the author identity comes from the settings page |
-| `close` / `reopen` | Close / reopen (optionally with one explanatory comment attached; comments first, then changes the state) | `issueNumber`; `comment` |
+| `close` / `reopen` | Close / reopen (optionally with one explanatory comment attached; comments first, then changes the state) | `issueNumber`; `comment`; `close` additionally takes `reason` (`completed` default / `not_planned`) |
 | `delete` | Delete an issue (**irreversible**, requires `confirm=true`) | `issueNumber` required; `confirm` |
 | `develop` | **Create a linked development branch** from the issue (branch name defaults to `<number>-<title-in-hyphenated-form>`) | `issueNumber` required; `name` / `base` |
 | `transfer` | Transfer the issue to **another repository** | `issueNumber` required; `targetRepo` required |

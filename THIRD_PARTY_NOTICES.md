@@ -22,8 +22,10 @@ reach the artifact are not listed.
 | scheduler | 0.28.0 | MIT License | 构建期内联 |
 | react-is | 19.2.8 | MIT License | 构建期内联 |
 | use-sync-external-store | 1.6.0 | MIT License | 构建期内联 |
+| antd | 6.6.3 | MIT License | 构建期内联 |
 | openpgp（OpenPGP.js） | 6.3.3 | GNU LGPL v3.0 or later | 随包独立库（运行期加载） |
 | zod | 4.6.7 | MIT License | 随包独立库（运行期加载） |
+| @napi-rs/keyring | 2.1.2 | MIT License | 随包原生模块（含平台二进制） |
 
 ## Bundled at build time
 
@@ -67,20 +69,37 @@ These are inlined into `ui/settings.bundle.js` at build time. Their original pac
 - Form: 不在本包 `node_modules` 里；随 SDK 的 components 产物一起被打进 `ui/settings.bundle.js`。
 - License: MIT License（正文见本文件末尾）
 
+### antd 6.6.3
+
+- Purpose: 由 `@hana/app-sdk` 的 components 产物内联进来（图标基础样式）。
+- Form: **只进了样式字符串，没进组件代码**：SDK 在运行期用 `createElement('style')` 注入的那段`.anticon{…}`（压缩前约 900 字节）随 `ui/settings.bundle.js` 进包。antd 的组件与其余样式没有进包。
+- License: MIT License（正文见本文件末尾）
+
 ## Shipped as a standalone library file
 
 ### openpgp（OpenPGP.js） 6.3.3
 
 - Purpose: 签名与验签（设置页的密钥生成、`githana_git(action="commit")` 的 `gpgsig`）—— 顶替原先随包的 GnuPG。
-- Form: 一份**独立、可替换的库文件** `bin/openpgp.min.mjs`（上游 npm 发行物 `dist/node/openpgp.min.mjs` 原样未修改）；由 `bin/app.mjs` 与 `bin/gpg.shim.mjs` 在**运行期**以相对路径 `import` 加载。构建期由 `scripts/build-app.mjs` 从 `node_modules/openpgp/dist/node/` 投影进来，并以 sha256 断言与上游逐字节相同。npm 包自身（含其 `.map` / 类型文件）不随包。
+- Form: 一份**独立、可替换的库文件** `bin/openpgp.min.mjs`（上游 npm 发行物 `dist/node/openpgp.min.mjs` 原样未修改）；由 `bin/app.mjs` 与 `bin/gpg.shim.mjs` 在**运行期**以相对路径 `import` 加载。构建期由 `scripts/build/build-app.mjs` 从 `node_modules/openpgp/dist/node/` 投影进来，并以 sha256 断言与上游逐字节相同。npm 包自身（含其 `.map` / 类型文件）不随包。
 - Source: https://github.com/openpgpjs/openpgpjs（原样未修改）
 - License: GNU LGPL v3.0 or later（正文见本文件末尾）
 
 ### zod 4.6.7
 
 - Purpose: 工具入参的单一来源（`githana_git` / `githana_pr` / `githana_api` 各动词的字段定义）：运行期由它校验参数，模型面的 `parameters` 也由 `z.toJSONSchema` 从同一份定义生成。
-- Form: 一份**独立、可替换的库文件** `bin/zod.min.mjs`；由 `bin/app.mjs` 在**运行期**以相对路径 `import` 加载。构建期由 `scripts/build-entries.mjs` 用 rspack 从 `node_modules/zod` 打成压缩后的单文件（发行物本体是上百个 ESM 模块的目录树，不宜以目录形态随包）。npm 包自身（含其 `src` / 类型文件）不随包。
+- Form: 一份**独立、可替换的库文件** `bin/zod.min.mjs`；由 `bin/app.mjs` 在**运行期**以相对路径 `import` 加载。构建期由 `scripts/build/build-entries.mjs` 用 rspack 从 `node_modules/zod` 打成压缩后的单文件（发行物本体是上百个 ESM 模块的目录树，不宜以目录形态随包）。npm 包自身（含其 `src` / 类型文件）不随包。
 - Source: https://github.com/colinhacks/zod
+- License: MIT License（正文见本文件末尾）
+
+## Shipped as a native module
+
+原生模块的二进制按平台分发：平台包只带本平台一份，universal 带六份（三 os × 两 cpu）。
+
+### @napi-rs/keyring 2.1.2
+
+- Purpose: 系统钥匙环访问（凭据信封的 KEK 存放在这里）：Windows 凭据管理器 / macOS Keychain / Linux Secret Service。
+- Form: **随包原生模块**：JS loader（~30 KB，静态列出各平台包）由 `build-entries` 内联进 `bin/keyring.worker.mjs`；预编译二进制留在外部解析的 `bin/node_modules/@napi-rs/keyring-<平台>-<arch>-<abi>/`（平台包只带本平台一份，universal 带六份）。主进程在 Node 权限模型下加载不了原生 addon，所以由 `bin/keyring.worker.mjs` 子进程 `require` 它。上游发行物自带 `LICENSE`，本文件同时列出其正文。
+- Source: https://github.com/Brooooooklyn/keyring-node
 - License: MIT License（正文见本文件末尾）
 
 ## Runtime not shipped with this package
@@ -88,14 +107,17 @@ These are inlined into `ui/settings.bundle.js` at build time. Their original pac
 - **git**: 宿主 Hana 自带 `<HANA_ROOT>/resources/git`（Git for Windows），App 通过
   `app/process.spawn` 直接使用它。它随宿主分发，其自己的 `LICENSE.txt` 就在宿主安装目录里，
   不由本包再带一份。
-- **本包不内嵌任何二进制**：签名由随包的纯 JS shim（`bin/gpg.shim.mjs` + `bin/openpgp.min.mjs`）
+- **本包不随带任何外部可执行文件**：签名由随包的纯 JS shim（`bin/gpg.shim.mjs` + `bin/openpgp.min.mjs`）
   完成，GitHub 请求由随包的 `bin/rest.worker.mjs` 直发，都不需要外部可执行文件。
+  包里唯一的本地编译产物是上面的钥匙环原生模块 `.node`（按平台分发），它以 npm 包形态随包，
+  不在 `vendor/bin/` 那套「外部可执行文件」的声明体系里。
 
 ## LGPL component and this project
 
 包内只有 **OpenPGP.js**（`bin/openpgp.min.mjs`）是 LGPL-3.0-or-later。其余代码分两类：
 本项目自己写的部分是 **MPL-2.0**；另有若干第三方包是 **Apache-2.0 与 MIT**（逐项见上表）——
-一部分在**构建期被内联**进设置页产物，**zod** 则以独立库文件 `bin/zod.min.mjs` 随包。
+一部分在**构建期被内联**进设置页产物，**zod** 以独立库文件 `bin/zod.min.mjs` 随包，
+**@napi-rs/keyring** 以原生模块（含平台 `.node`）随包。
 它们各按自己的条款走，本项目的 MPL-2.0 不覆盖它们。
 OpenPGP.js 与本项目的代码在同一个交付树里共存，但是**独立的作品**：
 
@@ -127,7 +149,7 @@ Larger Work 分发（只要履行 MPL 对本方代码的义务）；它不因为
 源码与目标代码。本包选择前者，所以本包里没有必须随带的源码搬运物。
 
 **要保持的不变量**：`bin/openpgp.min.mjs` 必须保持为一份**原样的上游发行物**（未经改写、未与他物合并）。
-`scripts/build-app.mjs` 在每次构建时校验它与 `node_modules/openpgp/dist/node/openpgp.min.mjs` 逐字节相同。
+`scripts/build/build-app.mjs` 在每次构建时校验它与 `node_modules/openpgp/dist/node/openpgp.min.mjs` 逐字节相同。
 只有保持原样，上面的 §4(d)(1) 论述才成立；一旦改写它或把它重新内联进入口，这套说法就失效。
 
 ## Full license texts
@@ -374,6 +396,32 @@ MIT License (Copyright (c) 2025 Colin McDonnell)
 MIT License
 
 Copyright (c) 2025 Colin McDonnell
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+MIT License (Copyright (c) 2020 N-API for Rust)
+
+MIT License
+
+Copyright (c) 2020 N-API for Rust
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

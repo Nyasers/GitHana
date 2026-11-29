@@ -21,9 +21,11 @@
 // 下面那张事实表（每个组件为什么在包里、以什么形态进来）是人写的知识；版本号一律从实装读，
 // 不手抄。判据是「代码进不进交付面」，不是「是不是依赖」：构建工具（rspack 等）不进产物，不列。
 //
-// 典型陷阱：`@hana/app-sdk` 自带的 `THIRD_PARTY_NOTICES.txt`（91 KB、80 个包）描述的是它的
-// `app-ui.js` 产物；本 App 只内联它的 `components` / `ui` 入口，antd 生态一个字节都没进包。
-// 所以那份文件整份搬运即失真——这里只列本包实际含有的组件。它仍被读，但只作**数据源**
+// 典型陷阱：`@hana/app-sdk` 自带的 `THIRD_PARTY_NOTICES.txt`（约 93 KB、83 个包）描述的是它的
+// `app-ui.js` 产物；本 App 只内联它的 `components` / `ui` 入口，antd 的组件代码没有进包。但
+// components 产物里内联了几段运行时注入的样式字符串，其中一段是 antd 图标基础样式（`.anticon{…}`，
+// 压缩前约 900 字节）——所以 antd 在表里，形态写「SDK 转述的一小段 CSS」。
+// SDK 那份文件整份搬运即失真（多了 80 来个本包根本没有的包）；它仍被读，但只作**数据源**
 // （取 SDK 内联那几个包的版本），不随包分发。
 //
 // ## 法条正文逐字节取自仓库
@@ -34,7 +36,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { at } from "../shared/root.mjs";
-import { readTarGz } from "../lib/archive.mjs";
+import { readTarGz } from "../shared/archive.mjs";
 
 /** 法条正文原文目录（仓库持有，不随包）。 */
 const LICENSE_SRC = at("scripts", "derive", "licenses");
@@ -80,7 +82,7 @@ function schedulerVersion() {
  * 这些包不在本仓 `node_modules` 里（是 SDK 内联进来的），所以版本只能从该声明读。
  * 缺声明即拒：宁可构建失败，也不产出一份漏了组件的合规文件。
  *
- * tgz 用 `scripts/lib/archive.mjs` 的 `readTarGz` 在内存里解（node:zlib），不再解到临时目录、
+ * tgz 用 `scripts/shared/archive.mjs` 的 `readTarGz` 在内存里解（node:zlib），不再解到临时目录、
  * 也不依赖系统的 tar 命令——这样在任一平台/机器上读包的行为一致。
  */
 function sdkInlinedVersions(wanted) {
@@ -104,6 +106,7 @@ const TEXT = {
   apache: "apache-2.0.txt",
   mitMeta: "mit-meta.txt",
   mitZod: "mit-zod.txt",
+  mitNapi: "mit-napi-rs.txt",
   lgpl: "lgpl-3.0.txt",
   gpl: "gpl-3.0.txt",
 };
@@ -116,6 +119,7 @@ function licenseSections() {
     section("Apache License 2.0", licenseText(TEXT.apache)),
     section("MIT License (Copyright (c) Meta Platforms, Inc. and affiliates.)", licenseText(TEXT.mitMeta)),
     section("MIT License (Copyright (c) 2025 Colin McDonnell)", licenseText(TEXT.mitZod)),
+    section("MIT License (Copyright (c) 2020 N-API for Rust)", licenseText(TEXT.mitNapi)),
     section("GNU Lesser General Public License v3.0", licenseText(TEXT.lgpl)),
     section("GNU General Public License v3.0", licenseText(TEXT.gpl)),
   ];
@@ -127,7 +131,7 @@ function licenseSections() {
  */
 function componentTable() {
   const sdkV = packedVersion();
-  const sdkInlined = sdkInlinedVersions(["react-is", "use-sync-external-store"]);
+  const sdkInlined = sdkInlinedVersions(["react-is", "use-sync-external-store", "antd"]);
   return {
     inlined: [
       {
@@ -173,23 +177,43 @@ function componentTable() {
         purpose: "由 `@hana/app-sdk` 的 components 产物内联进来（外部状态订阅）。",
         form: "不在本包 `node_modules` 里；随 SDK 的 components 产物一起被打进 `ui/settings.bundle.js`。",
       },
+      {
+        name: "antd",
+        version: sdkInlined["antd"],
+        license: "MIT License",
+        purpose: "由 `@hana/app-sdk` 的 components 产物内联进来（图标基础样式）。",
+        form:
+          "**只进了样式字符串，没进组件代码**：SDK 在运行期用 `createElement('style')` 注入的那段" +
+          "`.anticon{…}`（压缩前约 900 字节）随 `ui/settings.bundle.js` 进包。antd 的组件与其余样式没有进包。",
+      },
     ],
     shipped: [
       {
         name: "openpgp（OpenPGP.js）",
+        kind: "library",
         version: installedVersion("openpgp"),
         license: "GNU LGPL v3.0 or later",
         purpose: "签名与验签（设置页的密钥生成、`githana_git(action=\"commit\")` 的 `gpgsig`）—— 顶替原先随包的 GnuPG。",
-        form: "一份**独立、可替换的库文件** `bin/openpgp.min.mjs`（上游 npm 发行物 `dist/node/openpgp.min.mjs` 原样未修改）；由 `bin/app.mjs` 与 `bin/gpg.shim.mjs` 在**运行期**以相对路径 `import` 加载。构建期由 `scripts/build-app.mjs` 从 `node_modules/openpgp/dist/node/` 投影进来，并以 sha256 断言与上游逐字节相同。npm 包自身（含其 `.map` / 类型文件）不随包。",
+        form: "一份**独立、可替换的库文件** `bin/openpgp.min.mjs`（上游 npm 发行物 `dist/node/openpgp.min.mjs` 原样未修改）；由 `bin/app.mjs` 与 `bin/gpg.shim.mjs` 在**运行期**以相对路径 `import` 加载。构建期由 `scripts/build/build-app.mjs` 从 `node_modules/openpgp/dist/node/` 投影进来，并以 sha256 断言与上游逐字节相同。npm 包自身（含其 `.map` / 类型文件）不随包。",
         source: "https://github.com/openpgpjs/openpgpjs（原样未修改）",
       },
       {
         name: "zod",
+        kind: "library",
         version: installedVersion("zod"),
         license: "MIT License",
         purpose: "工具入参的单一来源（`githana_git` / `githana_pr` / `githana_api` 各动词的字段定义）：运行期由它校验参数，模型面的 `parameters` 也由 `z.toJSONSchema` 从同一份定义生成。",
-        form: "一份**独立、可替换的库文件** `bin/zod.min.mjs`；由 `bin/app.mjs` 在**运行期**以相对路径 `import` 加载。构建期由 `scripts/build-entries.mjs` 用 rspack 从 `node_modules/zod` 打成压缩后的单文件（发行物本体是上百个 ESM 模块的目录树，不宜以目录形态随包）。npm 包自身（含其 `src` / 类型文件）不随包。",
+        form: "一份**独立、可替换的库文件** `bin/zod.min.mjs`；由 `bin/app.mjs` 在**运行期**以相对路径 `import` 加载。构建期由 `scripts/build/build-entries.mjs` 用 rspack 从 `node_modules/zod` 打成压缩后的单文件（发行物本体是上百个 ESM 模块的目录树，不宜以目录形态随包）。npm 包自身（含其 `src` / 类型文件）不随包。",
         source: "https://github.com/colinhacks/zod",
+      },
+      {
+        name: "@napi-rs/keyring",
+        kind: "native",
+        version: installedVersion("@napi-rs/keyring"),
+        license: "MIT License",
+        purpose: "系统钥匙环访问（凭据信封的 KEK 存放在这里）：Windows 凭据管理器 / macOS Keychain / Linux Secret Service。",
+        form: "**随包原生模块**：JS loader（~30 KB，静态列出各平台包）由 `build-entries` 内联进 `bin/keyring.worker.mjs`；预编译二进制留在外部解析的 `bin/node_modules/@napi-rs/keyring-<平台>-<arch>-<abi>/`（平台包只带本平台一份，universal 带六份）。主进程在 Node 权限模型下加载不了原生 addon，所以由 `bin/keyring.worker.mjs` 子进程 `require` 它。上游发行物自带 `LICENSE`，本文件同时列出其正文。",
+        source: "https://github.com/Brooooooklyn/keyring-node",
       },
     ],
   };
@@ -216,7 +240,10 @@ function render() {
   L.push("| Component | Version | License | Form |");
   L.push("|---|---|---|---|");
   for (const c of inlined) L.push(`| ${c.name} | ${c.version} | ${c.license} | 构建期内联 |`);
-  for (const c of shipped) L.push(`| ${c.name} | ${c.version} | ${c.license} | 随包独立库（运行期加载） |`);
+  for (const c of shipped) {
+    const form = c.kind === "native" ? "随包原生模块（含平台二进制）" : "随包独立库（运行期加载）";
+    L.push(`| ${c.name} | ${c.version} | ${c.license} | ${form} |`);
+  }
   L.push("");
 
   // ── 构建期内联 ──
@@ -233,7 +260,18 @@ function render() {
 
   // ── 随包独立库 ──
   L.push("## Shipped as a standalone library file", "");
-  for (const c of shipped) {
+  for (const c of shipped.filter((x) => x.kind !== "native")) {
+    L.push(`### ${c.name} ${c.version}`, "");
+    L.push(`- Purpose: ${c.purpose}`);
+    L.push(`- Form: ${c.form}`);
+    if (c.source) L.push(`- Source: ${c.source}`);
+    L.push(`- License: ${c.license}（正文见本文件末尾）`, "");
+  }
+
+  // ── 随包原生模块 ──
+  L.push("## Shipped as a native module", "");
+  L.push("原生模块的二进制按平台分发：平台包只带本平台一份，universal 带六份（三 os × 两 cpu）。", "");
+  for (const c of shipped.filter((x) => x.kind === "native")) {
     L.push(`### ${c.name} ${c.version}`, "");
     L.push(`- Purpose: ${c.purpose}`);
     L.push(`- Form: ${c.form}`);
@@ -246,8 +284,10 @@ function render() {
   L.push("- **git**: 宿主 Hana 自带 `<HANA_ROOT>/resources/git`（Git for Windows），App 通过");
   L.push("  `app/process.spawn` 直接使用它。它随宿主分发，其自己的 `LICENSE.txt` 就在宿主安装目录里，");
   L.push("  不由本包再带一份。");
-  L.push("- **本包不内嵌任何二进制**：签名由随包的纯 JS shim（`bin/gpg.shim.mjs` + `bin/openpgp.min.mjs`）");
-  L.push("  完成，GitHub 请求由随包的 `bin/rest.worker.mjs` 直发，都不需要外部可执行文件。", "");
+  L.push("- **本包不随带任何外部可执行文件**：签名由随包的纯 JS shim（`bin/gpg.shim.mjs` + `bin/openpgp.min.mjs`）");
+  L.push("  完成，GitHub 请求由随包的 `bin/rest.worker.mjs` 直发，都不需要外部可执行文件。");
+  L.push("  包里唯一的本地编译产物是上面的钥匙环原生模块 `.node`（按平台分发），它以 npm 包形态随包，");
+  L.push("  不在 `vendor/bin/` 那套「外部可执行文件」的声明体系里。", "");
 
   // ── LGPL 关系说明（法律立场，人写；包内有 LGPL 组件时出现）──
   //    这里的措辞是承重墙：它描述的是「我们如何履行 LGPL」，不是修饰性声明。
@@ -255,7 +295,8 @@ function render() {
   L.push("## LGPL component and this project", "");
   L.push("包内只有 **OpenPGP.js**（`bin/openpgp.min.mjs`）是 LGPL-3.0-or-later。其余代码分两类：");
   L.push("本项目自己写的部分是 **MPL-2.0**；另有若干第三方包是 **Apache-2.0 与 MIT**（逐项见上表）——");
-  L.push("一部分在**构建期被内联**进设置页产物，**zod** 则以独立库文件 `bin/zod.min.mjs` 随包。");
+  L.push("一部分在**构建期被内联**进设置页产物，**zod** 以独立库文件 `bin/zod.min.mjs` 随包，");
+  L.push("**@napi-rs/keyring** 以原生模块（含平台 `.node`）随包。");
   L.push("它们各按自己的条款走，本项目的 MPL-2.0 不覆盖它们。");
   L.push("OpenPGP.js 与本项目的代码在同一个交付树里共存，但是**独立的作品**：", "");
   L.push("- 本项目的代码与 OpenPGP.js **不共享任何源文件**：它作为一份**独立、可替换的库文件**");
@@ -281,7 +322,7 @@ function render() {
   L.push("这条是它区别于「把库内联进 bundle」的关键——那是 §4(d)(0) 的重组路径，需要交付可重新组合的");
   L.push("源码与目标代码。本包选择前者，所以本包里没有必须随带的源码搬运物。", "");
   L.push("**要保持的不变量**：`bin/openpgp.min.mjs` 必须保持为一份**原样的上游发行物**（未经改写、未与他物合并）。");
-  L.push("`scripts/build-app.mjs` 在每次构建时校验它与 `node_modules/openpgp/dist/node/openpgp.min.mjs` 逐字节相同。");
+  L.push("`scripts/build/build-app.mjs` 在每次构建时校验它与 `node_modules/openpgp/dist/node/openpgp.min.mjs` 逐字节相同。");
   L.push("只有保持原样，上面的 §4(d)(1) 论述才成立；一旦改写它或把它重新内联进入口，这套说法就失效。", "");
 
   // ── 法条正文全文 ──

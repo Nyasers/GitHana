@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nyasers
 
 /**
- * tools/lib/gpg.shim.mjs — 充当 gpg.program 的签名/验签程序（独立入口，随包）。
+ * entries/gpg.shim.mjs — 充当 gpg.program 的签名/验签程序（独立入口，随包）。
  *
  * ## 为什么存在
  *
@@ -30,7 +30,7 @@
  * 「一个文件 + 系统钥匙环」，**不读 data.db**——这是刻意保持的边界：shim 由 git 直接拉起，
  * 不经过 App 进程，也不该为了信封结构把数据库依赖拉回来。
  *
- * 钥匙环经 lib/envelope.js → lib/keyring.worker.mjs 子进程访问；worker 的绝对路径由
+ * 钥匙环经 lib/envelope.js → entries/keyring.worker.mjs 子进程访问；worker 的绝对路径由
  * `GITHANA_KEYRING_WORKER` 环境变量传入（bin.js 注入，避免打包后的单文件猜路径）。
  * shim 由 process.execPath 拉起，不在 AppHost 的权限模型下，worker 里 require 原生 addon 正常。
  *
@@ -44,7 +44,7 @@
  */
 import fs from "node:fs";
 import * as openpgp from "openpgp";
-import { openSelfContained } from "../../lib/envelope.js";
+import { openSelfContained } from "../lib/envelope.js";
 
 function die(msg, code = 2) {
   process.stderr.write("[githana-gpg-shim] " + msg + "\n");

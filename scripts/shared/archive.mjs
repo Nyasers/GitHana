@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Nyasers
 //
-// scripts/lib/archive.mjs — 纯 Node 的解包（tar.gz / zip），只依赖 node:zlib。
+// scripts/shared/archive.mjs — 纯 Node 的解包（tar.gz / zip），只依赖 node:zlib。
 //
 // 为什么不用系统 tar / unzip：构建脚本要在任一平台、任一机器（含无 unzip 的 Linux CI、
 // 以及 Windows 与 Linux 的 tar 参数差异）上一致地读包，外部命令的存在性与方言都不能假定。
-// zip 的写入见 scripts/pack.mjs（同样是自足的写法）；这里补上读的一侧。
+// zip 的写入见 scripts/release/pack.mjs（同样是自足的写法）；这里补上读的一侧。
 //
 // 两个入口都返回 Map<规范化名, Buffer>：键是相对包根的路径（正斜杠、去掉前导 "./" 与尾部 "/"），
 // 值是解压后的字节。目录条目不进 Map（目录由写盘一侧按需创建）；符号/硬链接保留为空 Buffer 的
