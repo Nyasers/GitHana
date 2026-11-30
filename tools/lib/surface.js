@@ -24,6 +24,19 @@
  * 会把未声明的键判为多余键。所以每个分支 `.extend({ context: z.unknown().optional() })`——只为
  * 让宿主注入的那个键有声明。**模型面不含它**（`parameters` 从没有它的定义生成）。
  *
+ * ## 会话 cwd 兜底（App SDK 1.6.x 的自动 cwd）
+ *
+ * 宿主从 SDK 1.6 起在 `context.workspace` 里带上当前调用所属会话的
+ * `{ cwd: string | null, folders: string[] }`（拿不到会话时 cwd 为 null）。仓库上下文仍然
+ * 以显式参数为准；兜底只覆盖**这一类**动词：cwd 在自己的 schema 里是必填、含义是「要操作的
+ * 那个仓库」。cwd 是落盘位置的那类动词（`repo clone` 的 cwd 是父目录）声明
+ * `cwdIsDestination = true` 退出兜底——把会话目录当克隆目的地是替用户选了一个写入位置。
+ *
+ * 兜底只把「缺 cwd 必然报参数错」的调用变成「用宿主给的会话 cwd」。显式传值永远优先；
+ * cwd 在自己的 schema 里本来就可选的动作不受影响（那里缺 cwd 有各自的语义，见
+ * tools/lib/gh.js 的 repo 推断），不能靠一个兜底改变它们的含义。宿主没给 cwd（旧宿主 / 按钮
+ * 通道拿不到会话）时行为保持原样：该报缺参数还是报缺参数。
+ *
  * ## 模型面用平表，不用顶层 oneOf
  *
  * spec 实测（来自 dshana）：宿主 tool_help 的参数摘要收集器（bundle 里的 `o1e`）只读**顶层平铺的
@@ -47,6 +60,42 @@ import { recognizedCommands } from "./verbs.js";
 
 /** 宿主注入的调用上下文（callToken / agentId / sessionId…）：只为让 strictObject 放行这个键。 */
 const HOST_CONTEXT = { context: z.unknown().optional() };
+
+/**
+ * 宿主给的会话 cwd（`context.workspace.cwd`）。拿不到（旧宿主、按钮通道无会话、字段缺失）
+ * 一律返回 ""，调用方据此保持原行为。
+ *
+ * @param {unknown} context 宿主注入的 context
+ * @returns {string}
+ */
+function sessionCwd(context) {
+  const ws = context && typeof context === "object" ? context.workspace : null;
+  const cwd = ws && typeof ws === "object" ? ws.cwd : null;
+  return typeof cwd === "string" && cwd.trim() !== "" ? cwd.trim() : "";
+}
+
+/** 入参里给的 cwd 是否算「给了」：undefined / null / 空白都算没给。 */
+function hasCwd(input) {
+  const given = input ? input.cwd : undefined;
+  return given !== undefined && given !== null && String(given).trim() !== "";
+}
+
+/**
+ * 按需把会话 cwd 填进入参（见文件头「会话 cwd 兜底」）。
+ *
+ * 只对「cwd 在自己的 schema 里必填、且不是落盘位置」的动作生效：那里缺 cwd 本来就是一发
+ * 必错的参数校验，兜底不会改掉任何已经能跑通的调用。
+ *
+ * @param {Record<string, unknown>} input 原始入参
+ * @param {object} mod action 模块
+ * @returns {Record<string, unknown>} 原对象或填了 cwd 的副本
+ */
+function withSessionCwd(input, mod) {
+  if (!input || hasCwd(input) || mod.cwdIsDestination === true) return input;
+  if (!requiredKeysOf(mod.schema).includes("cwd")) return input;
+  const cwd = sessionCwd(input.context);
+  return cwd ? { ...input, cwd } : input;
+}
 
 /**
  * 去掉 zod 投影里的空 `additionalProperties: {}`（= 允许任意附加键，本就是 JSON Schema 在有该键
@@ -253,7 +302,8 @@ export function createSurface({
       // action 是分发键（不是载荷）：先按上面的 trim 归一，再让 zod 校验其余字段——
       // 否则 " commit " 这种带空白的输入会以 invalid_union 落进 issues，丢掉"已识别出 action"这件事。
       // 校验收在这一处，失败返回**全部** issues（不是第一条就停）。
-      const parsed = union.safeParse({ ...input, action: raw });
+      // 缺 cwd 的必填动词先按会话 cwd 兜底（见文件头），再走同一份校验。
+      const parsed = union.safeParse(withSessionCwd({ ...input, action: raw }, entry.mod));
       if (!parsed.success) return formatIssues(entry.options.label, parsed.error.issues);
       try {
         return await entry.mod.run(parsed.data, ctx, entry.options);
@@ -329,7 +379,7 @@ export function createSingleSurface({
     //   · 指向别的工具 → 拒，并指名正确那个（比 zod 的 unrecognized_keys 有用）。
     const raw = normalizeAction(input && input.action);
     if (raw && raw !== mod.command) return misroutedMessage(name, raw, [mod.command], verbs);
-    const parsed = validator.safeParse({ ...input, action: mod.command });
+    const parsed = validator.safeParse(withSessionCwd({ ...input, action: mod.command }, mod));
     if (!parsed.success) return formatIssues(label, parsed.error.issues);
     try {
       return await mod.run(parsed.data, ctx, { ...options, label });

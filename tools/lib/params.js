@@ -21,11 +21,19 @@
  */
 import { z } from "zod";
 
-/** 工作目录（仓库绝对路径）：仓库上下文一律显式传参，不做工作目录隐式推断。 */
+/**
+ * 工作目录（仓库绝对路径）。
+ *
+ * 显式传值永远优先。必填的仓库动词（git 三个 / pr checkout・revert / repo sync）可以不给：
+ * 宿主从 App SDK 1.6 起把当前会话的 cwd 放进 `context.workspace`，surface 在缺值时用它兜底
+ * （见 tools/lib/surface.js）。以落盘位置为 cwd 的动词不靠这个兜底（`repo clone` 自己声明
+ * `cwdIsDestination`）。可选的那些动词不兜底：在那里缺 cwd 各有自己的语义（repo 推断），
+ * 不能被一个兜底改掉。
+ */
 export const cwd = z
   .string()
   .describe(
-    "absolute path of the local repository (e.g. E:\\workspace\\my-repo). Repository context is always passed explicitly, never inferred implicitly; which verbs require it is documented with each action's parameters",
+    "absolute path of the local repository (e.g. E:\\workspace\\my-repo). Explicit always wins; on git verbs (commit / exec / push), pr checkout / revert and repo sync it may be omitted — the host then supplies the current session's cwd (App SDK 1.6 auto cwd). repo clone always needs an explicit parent directory; verbs that accept repo explicitly do not fall back",
   );
 
 /** 工作目录：只作兜底的 GitHub 动作可选（不用它取缺省值；见各 action 的 run()）。 */

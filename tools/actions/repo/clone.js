@@ -45,6 +45,13 @@ import { startCommandTask } from "../../lib/transfer-task.js";
 export const command = "clone";
 export const summary = "Clone a repository locally in the background (runs git clone); returns a task handle and posts the result back to this session";
 
+/**
+ * 这里 cwd 是**落盘位置**（克隆落在 cwd/<仓库名>）而不是「要操作的那个仓库」，所以退出
+ * 会话 cwd 兜底（见 tools/lib/surface.js 的「会话 cwd 兜底」）：不带 cwd 就克隆到当前会话
+ * 目录，是替用户选了一个写入位置，不是一个可接受的默认值。
+ */
+export const cwdIsDestination = true;
+
 export const schema = {
   repo: params.repo.describe("Required: the repository to clone, in owner/repo form (this verb does not infer it from cwd)"),
   cwd: params.cwd.describe("Absolute path of the local **parent directory**: the clone lands under cwd/<repository name> (must already exist)"),
