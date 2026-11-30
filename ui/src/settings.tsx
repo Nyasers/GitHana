@@ -30,6 +30,7 @@ import {
   ErrorState,
   Inline,
   SaveButton,
+  type SaveButtonStatus,
   Select,
   SettingRow,
   SettingsPage,
@@ -45,12 +46,154 @@ import "./settings.css";
 /** 带 HTTP 语义的错误：页面靠 `code` / `status` 分辨「流程已不在服务端」与「网络抖动」。 */
 type HttpError = Error & { code?: string; status?: number };
 
+// ───────────────────────── 页面读到的服务端形状 ─────────────────────────
+//
+// 每个类型都标了它来自哪个端点、由后端的哪个函数产出。只列本页真正读到的字段，
+// 同一端点回传的其它字段（如 status.host / status.resolution）不在这里声明。
+// 第 3 层会把这些类型搬进 ui/src/types/，并在读取边界加响应校验。
+
+/** 署名身份：提交 / 评论 / PR 三处各自二选一（lib/prefs.js 的 IDENTITIES）。 */
+type Identity = "user" | "app";
+/** 共同作者：比 Identity 多一个 agent。agent 没有 GitHub 身份，只能出现在 coa 里。 */
+type Credit = Identity | "agent";
+/** 署名偏好的三个单选题（lib/prefs.js 的 CHOICES）。 */
+type AuthorChoice = "commit" | "comment" | "pr";
+
+/** GET /settings/prefs、POST /settings/prefs → lib/prefs.js 的 readAuthorPrefs / saveAuthorPrefs。 */
+type Author = {
+  commit: Identity;
+  coa: Credit[];
+  comment: Identity;
+  pr: Identity;
+};
+
+/** GET /settings/state 的 secret 字段 → lib/secret.js secretInfo()。 */
+type SecretInfo = {
+  configured: boolean;
+  protection: string | null;
+  backendAvailable: boolean;
+  readable: boolean;
+  login: string | null;
+  refreshExpiresAt: string | null;
+  needsReauth: boolean;
+  legacyPatPresent: boolean;
+};
+
+/** status.pubkey.publishedInfo → lib/gpg-publish.js publishedInfo()。 */
+type PublishedInfo = {
+  published: boolean;
+  id: number | null;
+  uploadedAt: string | null;
+  login: string | null;
+  pending: number;
+};
+
+/** GET /settings/state 的 status 字段 → lib/routes/status.js collectStatus()。 */
+type AppStatus = {
+  dataDir: string | null;
+  tools: { git?: { version: string | null } };
+  signing: {
+    shimPresent: boolean;
+    openpgpLibPresent: boolean;
+    shimPath: string | null;
+    backend: string;
+  };
+  rest: {
+    workerPresent: boolean;
+    workerPath: string | null;
+    runtimeVersion: string;
+    allowedHosts: string[];
+  };
+  pubkey: {
+    present: boolean;
+    fpr: string | null;
+    uid: string | null;
+    publishedInfo: PublishedInfo | null;
+  };
+};
+
+/** GET /settings/state 的响应体（注册在 lib/routes/settings.js）。 */
+type SettingsState = {
+  tokenConfigured: boolean;
+  secret: SecretInfo;
+  status: AppStatus;
+};
+
+/** GET /actions/identity 的两种形态（lib/routes/actions.js）。 */
+type IdentityOk = {
+  ok: true;
+  authenticated: true;
+  id: number | null;
+  login: string;
+  name: string;
+  loginName: string;
+  publicEmail: string | null;
+  commitEmail: string | null;
+};
+type IdentityDenied = { ok: false; authenticated: false; text: string };
+type IdentityResponse = IdentityOk | IdentityDenied;
+
+/** POST /actions/oauth/start → lib/oauth.js startDeviceFlow()。 */
+type OAuthStartResponse = {
+  flowId: string;
+  userCode: string;
+  verificationUri: string;
+  interval: number;
+  expiresIn: number;
+};
+
+/** GET /actions/oauth/poll → lib/oauth.js pollDeviceFlow()。 */
+type OAuthPollResponse = {
+  status: "pending" | "ready" | "error" | "not_found";
+  interval?: number;
+  code?: string;
+  message?: string;
+};
+
+/** GET /actions/pubkey → lib/routes/pubkey.js collectPubkeyData()（本页只读 pubkey 正文）。 */
+type PubkeyResponse = { pubkey?: string };
+
+/** GET /actions/token-issuer → lib/app-auth.js 的 ISSUER_URL。 */
+type IssuerResponse = { url?: string | null };
+
+/** 只读文本回执：/actions/keygen、/actions/gpg/publish、/actions/gpg/unpublish。 */
+type TextResponse = { ok?: boolean; text?: string };
+
+/** POST /settings/legacy-pat/clear 的回执（lib/routes/settings.js）。 */
+type ClearLegacyResponse = { ok?: boolean; cleared?: boolean; reason?: string };
+
+/** POST /settings/prefs 的回执。 */
+type AuthorResponse = { ok?: boolean; author?: Author };
+
+/** device flow 的页面状态（纯本地，不来自网络）。 */
+type OAuthState = {
+  flowId: string | null;
+  userCode: string | null;
+  verificationUri: string | null;
+  interval: number;
+  expiresAt: number | null;
+  status: "idle" | "starting" | "waiting" | "ready" | "error";
+  error: string | null;
+  errorCode: string | null;
+};
+
+/** 自动开浏览器 / 写剪贴板的结果：两件各自独立成败，所以各自一段。 */
+type VerifyChannel = { ok: boolean; text: string };
+type Handoff = { clipboard: VerifyChannel; browser: VerifyChannel };
+
+/** GitHub 身份读取的三态。 */
+type IdentityRead = { loading: boolean; data: IdentityOk | null; text: string | null };
+/** 署名偏好读取的三态。 */
+type AuthorRead = { loading: boolean; data: Author | null; error: string | null };
+/** 签发服务地址读取的三态。 */
+type IssuerRead = { loading: boolean; data: IssuerResponse | null; error: string | null };
+
 /** 共同作者的固定顺序与展示名（与 tools/actions/git/commit.js 的 CREDIT_KEYS 一致）。 */
-const IDENTITY_KEYS = ["user", "app", "agent"];
-const IDENTITY_LABELS = { user: "用户", app: "App", agent: "Agent" };
+const IDENTITY_KEYS: Credit[] = ["user", "app", "agent"];
+const IDENTITY_LABELS: Record<Credit, string> = { user: "用户", app: "App", agent: "Agent" };
 
 /** 后端基址：本 App 的路由根（/api/apps/<appId>/routes/）。 */
-function apiBase() {
+function apiBase(): string | null {
   const m = /^(\/api\/apps\/[^/]+\/)ui(?:\/|$)/.exec(window.location.pathname || "");
   return m ? `${m[1]}routes/` : null;
 }
@@ -60,7 +203,7 @@ function apiBase() {
  * 页面对自己后端路由的请求不会自动带凭证（没有 cookie）——凭证就在路径里那段。
  * 查询串形态优先（appSurfaceSession）。两种携带方式宿主都认，这里用 header。
  */
-function surfaceCredential() {
+function surfaceCredential(): string | null {
   const fromQuery = new URLSearchParams(window.location.search).get("appSurfaceSession");
   if (fromQuery) return fromQuery;
   const m = /\/ui\/_surface\/([^/]+)\//.exec(window.location.pathname || "");
@@ -72,7 +215,7 @@ function surfaceCredential() {
   }
 }
 
-function authHeaders(extra) {
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
   const cred = surfaceCredential();
   return cred ? { ...(extra || {}), "X-Hana-App-Surface-Session": cred } : { ...(extra || {}) };
 }
@@ -83,7 +226,7 @@ function baseOrThrow() {
   return base;
 }
 
-async function getJson(path) {
+async function getJson<T>(path: string): Promise<T> {
   const base = baseOrThrow();
   const res = await fetch(`${base}${path}${path.includes("?") ? "&" : "?"}ts=${Date.now()}`, {
     cache: "no-store",
@@ -102,7 +245,7 @@ async function getJson(path) {
   return data;
 }
 
-async function postJson(path, body, { signal }: { signal?: AbortSignal } = {}) {
+async function postJson<T>(path: string, body?: unknown, { signal }: { signal?: AbortSignal } = {}): Promise<T> {
   const base = baseOrThrow();
   const res = await fetch(`${base}${path}`, {
     method: "POST",
@@ -124,7 +267,7 @@ async function postJson(path, body, { signal }: { signal?: AbortSignal } = {}) {
 }
 
 /** 加密后端的人类可读名。 */
-function protectionLabel(protection) {
+function protectionLabel(protection: string | null | undefined): string {
   switch (protection) {
     case "dpapi-current-user":
       return "DPAPI（当前用户）";
@@ -140,18 +283,18 @@ function protectionLabel(protection) {
 }
 
 /** 时间戳 → 本地可读（到分钟，不带秒；解析失败原样返回）。 */
-function formatTime(value) {
+function formatTime(value: string | null | undefined): string {
   const s = String(value || "").trim();
   if (!s) return "—";
   const t = Date.parse(s);
   if (!Number.isFinite(t)) return s;
   const d = new Date(t);
-  const p = (n) => String(n).padStart(2, "0");
+  const p = (n: number) => String(n).padStart(2, "0");
   return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
 /** 剩余秒数 → mm:ss。 */
-function formatCountdown(seconds) {
+function formatCountdown(seconds: number): string {
   const n = Math.max(0, Math.floor(Number(seconds) || 0));
   const m = Math.floor(n / 60);
   const s = n % 60;
@@ -159,12 +302,24 @@ function formatCountdown(seconds) {
 }
 
 /** 状态短语：已配置 / 未配置。 */
-function StatusText({ ok, on, off }) {
+function StatusText({ ok, on, off }: { ok: boolean; on: ReactNode; off: ReactNode }) {
   return <span className={ok ? "gh-val gh-ok" : "gh-val gh-off"}>{ok ? on : off}</span>;
 }
 
-/** 两选一的身份下拉：提交 / 评论 / PR 共用。 */
-function IdentitySelect({ ariaLabel, value, onChange }) {
+/** 两选一的身份下拉：提交 / 评论 / PR 共用。
+ *
+ * 入参按 Identity 收：`Select` 的 onChange 只保证 string，若把 `"user" | "app"` 的
+ * 处理函数直接传进去，那一层宽化会把错值（例如 "comment"）漏进选项里。归一放在这里。
+ */
+function IdentitySelect({
+  ariaLabel,
+  value,
+  onChange,
+}: {
+  ariaLabel: string;
+  value: Identity;
+  onChange: (value: Identity) => void;
+}) {
   return (
     <Select
       ariaLabel={ariaLabel}
@@ -173,7 +328,7 @@ function IdentitySelect({ ariaLabel, value, onChange }) {
         { value: "user", label: IDENTITY_LABELS.user },
         { value: "app", label: IDENTITY_LABELS.app },
       ]}
-      onChange={onChange}
+      onChange={(next) => onChange(next === "app" ? "app" : "user")}
     />
   );
 }
@@ -199,11 +354,9 @@ function MonoText({ children, title }: { children: ReactNode; title?: string }) 
  * 两件事各自独立成败，所以各自回报：合成一句话会让「浏览器没开」和「剪贴板没写成」
  * 混成一团，而这两件对用户的下一步不一样（前者要手动点链接，后者要手动输码）。
  * 两件都不阻断授权：页面上的链接与验证码始终可手动使用。
- *
- * @returns {Promise<{ clipboard: {ok: boolean, text: string}, browser: {ok: boolean, text: string} }>}
  */
-async function sendToVerification(verificationUri, userCode) {
-  const out = { clipboard: { ok: false, text: "" }, browser: { ok: false, text: "" } };
+async function sendToVerification(verificationUri: string, userCode: string): Promise<Handoff> {
+  const out: Handoff = { clipboard: { ok: false, text: "" }, browser: { ok: false, text: "" } };
 
   try {
     const r = await hana.clipboard.writeText({ text: userCode });
@@ -235,7 +388,7 @@ async function sendToVerification(verificationUri, userCode) {
  * 再开一次验证页（等待期间用户可能提前关了那个标签页）。
  * @returns {Promise<string>} 给用户看的一句话
  */
-async function reopenVerification(verificationUri) {
+async function reopenVerification(verificationUri: string): Promise<string> {
   try {
     const r = await hana.external.open({ url: verificationUri });
     return r && r.opened ? "已再次打开验证页" : "没能自动打开，请复制链接手动访问";
@@ -251,7 +404,7 @@ const POLL_TRANSIENT_RETRIES = 3;
 const APP_SETTINGS_HINT = "https://github.com/apps/githana-app";
 
 /** 把验证页地址送进剪贴板（自动开浏览器失败时的手动退路）。 */
-async function copyLink(url) {
+async function copyLink(url: string): Promise<string> {
   try {
     await navigator.clipboard.writeText(url);
     return "链接已复制";
@@ -271,7 +424,7 @@ async function copyLink(url) {
  * 网络类失败是暂时的（重试）；配置类失败重试没用（要去改 GitHub App 设置）。
  * 把这两类写成同一行英文报错等于把判断推给用户，所以在这里分流。
  */
-function startFailureText(code, message) {
+function startFailureText(code: string, message: string): string {
   switch (code) {
     case "timeout":
       return (
@@ -292,7 +445,7 @@ function startFailureText(code, message) {
 }
 
 /** device flow 的初始态。 */
-const OAUTH_IDLE = {
+const OAUTH_IDLE: OAuthState = {
   flowId: null,
   userCode: null,
   verificationUri: null,
@@ -304,41 +457,41 @@ const OAUTH_IDLE = {
 };
 
 function GitHanaSettings() {
-  const [state, setState] = useState(null);
-  const [loadError, setLoadError] = useState(null);
+  const [state, setState] = useState<SettingsState | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // device flow 授权
-  const [oauth, setOauth] = useState(OAUTH_IDLE);
+  const [oauth, setOauth] = useState<OAuthState>(OAUTH_IDLE);
   const [remaining, setRemaining] = useState(0);
-  const [handoff, setHandoff] = useState(null);
-  const [reopenMsg, setReopenMsg] = useState(null);
+  const [handoff, setHandoff] = useState<Handoff | null>(null);
+  const [reopenMsg, setReopenMsg] = useState<string | null>(null);
   const intervalRef = useRef(5);
   // 发起请求的 AbortController：网络卡住时用户要能停下来，不必等它自己超时。
-  const startAbortRef = useRef(null);
+  const startAbortRef = useRef<AbortController | null>(null);
 
   // 面向用户的一条状态消息（退出授权的结果等）
-  const [noticeMsg, setNoticeMsg] = useState(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
   // GitHub 身份（REST /user）：显式读取，不隐式轮询
-  const [identity, setIdentity] = useState({ loading: false, data: null, text: null });
+  const [identity, setIdentity] = useState<IdentityRead>({ loading: false, data: null, text: null });
   const [identityTried, setIdentityTried] = useState(false);
 
   // GPG 手动档
   const [kgBusy, setKgBusy] = useState(false);
   const [kgConfirm, setKgConfirm] = useState(false);
-  const [kgText, setKgText] = useState(null);
-  const [keyText, setKeyText] = useState(null);
-  const [copyMsg, setCopyMsg] = useState(null);
+  const [kgText, setKgText] = useState<string | null>(null);
+  const [keyText, setKeyText] = useState<string | null>(null);
+  const [copyMsg, setCopyMsg] = useState<string | null>(null);
   const [pubBusy, setPubBusy] = useState(false);
-  const [pubText, setPubText] = useState(null);
+  const [pubText, setPubText] = useState<string | null>(null);
   const [unpubConfirm, setUnpubConfirm] = useState(false);
 
   // 旧 PAT 记录清除
   const [legacyBusy, setLegacyBusy] = useState(false);
-  const [legacyMsg, setLegacyMsg] = useState(null);
+  const [legacyMsg, setLegacyMsg] = useState<string | null>(null);
 
   // 令牌签发服务（私钥只在服务器上）
-  const [issuer, setIssuer] = useState({ loading: true, data: null, error: null });
+  const [issuer, setIssuer] = useState<IssuerRead>({ loading: true, data: null, error: null });
 
   // 高级与诊断区：默认折叠，只展示用户要操心的两条主线。
   const [accountDetailOpen, setAccountDetailOpen] = useState(false);
@@ -349,7 +502,7 @@ function GitHanaSettings() {
 
   const refresh = useCallback(async () => {
     try {
-      const data = await getJson("settings/state");
+      const data = await getJson<SettingsState>("settings/state");
       setState(data);
       setLoadError(null);
     } catch (e) {
@@ -363,7 +516,7 @@ function GitHanaSettings() {
 
   const loadIssuer = useCallback(async () => {
     try {
-      const data = await getJson("actions/token-issuer");
+      const data = await getJson<IssuerResponse>("actions/token-issuer");
       setIssuer({ loading: false, data, error: null });
     } catch (e) {
       setIssuer({ loading: false, data: null, error: String((e && e.message) || e) });
@@ -375,14 +528,14 @@ function GitHanaSettings() {
   }, [loadIssuer]);
 
   // 署名偏好（非机密）：author 下按用途铺开；页面改草稿，点保存才落库。
-  const [prefs, setPrefs] = useState({ loading: true, data: null, error: null });
-  const [prefsMsg, setPrefsMsg] = useState(null);
-  const [draft, setDraft] = useState(null);
-  const [saveStatus, setSaveStatus] = useState("idle");
+  const [prefs, setPrefs] = useState<AuthorRead>({ loading: true, data: null, error: null });
+  const [prefsMsg, setPrefsMsg] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Author | null>(null);
+  const [saveStatus, setSaveStatus] = useState<SaveButtonStatus>("idle");
 
   const loadPrefs = useCallback(async () => {
     try {
-      const data = await getJson("settings/prefs");
+      const data = await getJson<AuthorResponse>("settings/prefs");
       const author = (data && data.author) || null;
       setPrefs({ loading: false, data: author, error: null });
       if (author) setDraft(author);
@@ -396,7 +549,7 @@ function GitHanaSettings() {
   }, [loadPrefs]);
 
   // 与 lib/prefs.js 的内置默认保持一致。
-  const FALLBACK_AUTHOR = {
+  const FALLBACK_AUTHOR: Author = {
     commit: "user",
     coa: ["user", "agent"],
     comment: "app",
@@ -406,7 +559,7 @@ function GitHanaSettings() {
 
   /** 改一个二选一的用途（commit / comment / pr）。 */
   const setChoice = useCallback(
-    (key, value) => {
+    (key: AuthorChoice, value: Identity) => {
       setDraft((cur) => ({ ...(cur || prefs.data || FALLBACK_AUTHOR), [key]: value }));
       setSaveStatus("idle");
     },
@@ -415,7 +568,7 @@ function GitHanaSettings() {
 
   /** 切换一个共同作者。 */
   const toggleCoa = useCallback(
-    (who) => {
+    (who: Credit) => {
       setDraft((cur) => {
         const base = cur || prefs.data || FALLBACK_AUTHOR;
         const list = Array.isArray(base.coa) ? base.coa : [];
@@ -432,7 +585,7 @@ function GitHanaSettings() {
     setSaveStatus("saving");
     setPrefsMsg(null);
     try {
-      const r = await postJson("settings/prefs", { author: submitted });
+      const r = await postJson<AuthorResponse>("settings/prefs", { author: submitted });
       const saved = (r && r.author) || submitted;
       setPrefs({ loading: false, data: saved, error: null });
       // 草稿没在等待期间被改过就跟随服务端（服务端会归一化顺序与非法值）。
@@ -463,7 +616,7 @@ function GitHanaSettings() {
     setHandoff(null);
     setReopenMsg(null);
     try {
-      const res = await postJson("actions/oauth/start", {}, { signal: ctl ? ctl.signal : undefined });
+      const res = await postJson<OAuthStartResponse>("actions/oauth/start", {}, { signal: ctl ? ctl.signal : undefined });
       intervalRef.current = Number(res.interval) > 0 ? Number(res.interval) : 5;
       setOauth({
         flowId: res.flowId,
@@ -534,7 +687,7 @@ function GitHanaSettings() {
     setReopenMsg(null);
     setNoticeMsg(null);
     try {
-      await postJson("actions/oauth/revoke", {});
+      await postJson<{ ok?: boolean }>("actions/oauth/revoke", {});
       setIdentity({ loading: false, data: null, text: null });
       setIdentityTried(false);
       await refresh();
@@ -552,7 +705,8 @@ function GitHanaSettings() {
   //     此时 flow 仍在服务端活着，下一跳完全可能成功。
   // 其余错误码（expired_token / access_denied / device_flow_disabled …）是终态。
   useEffect(() => {
-    if (!oauth.flowId || oauth.status !== "waiting") return undefined;
+    const flowId = oauth.flowId;
+    if (!flowId || oauth.status !== "waiting") return undefined;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let transient = 0;
@@ -567,14 +721,14 @@ function GitHanaSettings() {
       return false;
     };
 
-    const giveUp = (errorCode, error) => {
+    const giveUp = (errorCode: string, error: string | null) => {
       setOauth({ ...OAUTH_IDLE, status: "error", errorCode, error });
     };
 
     const tick = async () => {
       if (cancelled) return;
       try {
-        const res = await getJson(`actions/oauth/poll?id=${encodeURIComponent(oauth.flowId)}`);
+        const res = await getJson<OAuthPollResponse>(`actions/oauth/poll?id=${encodeURIComponent(flowId)}`);
         if (cancelled) return;
         if (res.status === "pending") {
           transient = 0;
@@ -628,11 +782,12 @@ function GitHanaSettings() {
 
   // 剩余时间倒计时（只在等待授权时跑）。
   useEffect(() => {
-    if (oauth.status !== "waiting" || !oauth.expiresAt) {
+    const expiresAt = oauth.expiresAt;
+    if (oauth.status !== "waiting" || !expiresAt) {
       setRemaining(0);
       return undefined;
     }
-    const update = () => setRemaining(Math.max(0, Math.round((oauth.expiresAt - Date.now()) / 1000)));
+    const update = () => setRemaining(Math.max(0, Math.round((expiresAt - Date.now()) / 1000)));
     update();
     const t = setInterval(update, 1000);
     return () => clearInterval(t);
@@ -641,7 +796,7 @@ function GitHanaSettings() {
   const loadIdentity = useCallback(async () => {
     setIdentity((prev) => ({ ...prev, loading: true, text: null }));
     try {
-      const data = await getJson("actions/identity");
+      const data = await getJson<IdentityResponse>("actions/identity");
       if (data && data.authenticated) {
         setIdentity({ loading: false, data, text: null });
       } else {
@@ -658,7 +813,7 @@ function GitHanaSettings() {
     setPubText(null);
     setCopyMsg(null);
     try {
-      const res = await postJson("actions/keygen", {});
+      const res = await postJson<TextResponse>("actions/keygen", {});
       setKgText(res.text || "完成");
       setKgConfirm(false);
       await refresh();
@@ -676,7 +831,7 @@ function GitHanaSettings() {
     setPubBusy(true);
     setPubText(null);
     try {
-      const res = await postJson("actions/gpg/publish", {});
+      const res = await postJson<TextResponse>("actions/gpg/publish", {});
       setPubText(res.text || "完成");
       await refresh();
     } catch (e) {
@@ -691,7 +846,7 @@ function GitHanaSettings() {
     setUnpubConfirm(false);
     setCopyMsg(null);
     try {
-      const res = await postJson("actions/gpg/unpublish", {});
+      const res = await postJson<TextResponse>("actions/gpg/unpublish", {});
       setCopyMsg(res.text || "完成");
       await refresh();
       // 密钥已被移除，展开的公钥视图没有内容可看了。
@@ -707,7 +862,7 @@ function GitHanaSettings() {
     setLegacyBusy(true);
     setLegacyMsg(null);
     try {
-      const res = await postJson("settings/legacy-pat/clear", {});
+      const res = await postJson<ClearLegacyResponse>("settings/legacy-pat/clear", {});
       setLegacyMsg(res.cleared ? "旧 PAT 记录已清除" : res.reason || "本地没有旧 PAT 记录");
       await refresh();
     } catch (e) {
@@ -730,7 +885,7 @@ function GitHanaSettings() {
   const copyPubkey = useCallback(async () => {
     setCopyMsg(null);
     try {
-      const data = await getJson("actions/pubkey");
+      const data = await getJson<PubkeyResponse>("actions/pubkey");
       if (!data || !data.pubkey) {
         setCopyMsg("尚未生成公钥");
         return;
@@ -771,7 +926,7 @@ function GitHanaSettings() {
     );
     if (!keyDetailOpen || !hasKey || keyText) return undefined;
     let cancelled = false;
-    getJson("actions/pubkey")
+    getJson<PubkeyResponse>("actions/pubkey")
       .then((data) => {
         if (cancelled) return;
         const text = data && data.pubkey;
@@ -806,13 +961,15 @@ function GitHanaSettings() {
     );
   }
 
-  const status = state.status || {};
-  const secret = state.secret || {};
-  const tools = status.tools || {};
-  const rest = status.rest || {};
-  const signing = status.signing || {};
-  const pk = status.pubkey || {};
-  const published = (pk && pk.publishedInfo) || {};
+  const status = state.status;
+  const secret = state.secret;
+  const tools = status.tools;
+  const rest = status.rest;
+  const signing = status.signing;
+  const pk = status.pubkey;
+  // publishedInfo 在「没有数据目录 / 没读过发布记录」时是 null；Partial 让空记录与
+  // 完整记录共用一套读取代码（与原来的 `|| {}` 等价）。
+  const published: Partial<PublishedInfo> = pk.publishedInfo || {};
   const authorized = !!state.tokenConfigured;
   const needsReauth = !!secret.needsReauth;
   const waiting = oauth.status === "waiting";
@@ -821,7 +978,8 @@ function GitHanaSettings() {
   //
   // 以 `expiresAt` 为凭据而不是 `remaining`：后者是另一个 effect 在首次渲染**之后**才写的，
   // 刚进 waiting 的那一帧它还是 0，用它判断会让「已过期」和「重新登录」闪一下。
-  const expired = waiting && Boolean(oauth.expiresAt) && Date.now() >= oauth.expiresAt;
+  const expiresAt = oauth.expiresAt;
+  const expired = waiting && expiresAt !== null && Date.now() >= expiresAt;
 
   return (
     <SettingsPage>
@@ -1352,4 +1510,5 @@ try {
   /* 非 App 路由：跳过报到 */
 }
 
-createRoot(document.getElementById("root")).render(<Root />);
+const rootElement = document.getElementById("root");
+if (rootElement) createRoot(rootElement).render(<Root />);
