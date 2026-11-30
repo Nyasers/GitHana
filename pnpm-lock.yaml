@@ -70,8 +70,8 @@ packages:
     resolution: {integrity: sha512-JP7OYH38Q7+pyTAe14raZHLQIK7BDKbdwji+Xi3pcd/6QkJYQH3SX4wu6EplGrGJWRepoNzedfm0G3B9Z4e9Rw==}
 
   '@hana/app-sdk@file:vendor/hana-app-sdk/hana-app-sdk.tgz':
-    resolution: {integrity: sha512-mq36wCHoemBHdwJJoSEWb2OSYxZs9ZWxk22W9e0RiKJUxwAvD3ekyyQNJ1nb0SAk91gcILp9HBeFVvAIQC8Ikg==, tarball: file:vendor/hana-app-sdk/hana-app-sdk.tgz}
-    version: 1.5.118-beta
+    resolution: {integrity: sha512-SbStAzdfBHYM/up0EmZMh6xFbPJ6eioWDZ5341QqcZsDNQlx7VL2kiiNc8eXtUqiQbhreWBqtfkYZhEMjtwBsA==, tarball: file:vendor/hana-app-sdk/hana-app-sdk.tgz}
+    version: 1.6.2-beta
     peerDependencies:
       react: '>=19'
       react-dom: '>=19'

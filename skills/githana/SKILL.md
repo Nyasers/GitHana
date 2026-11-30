@@ -109,9 +109,9 @@ parameter list). Parameter shapes are whatever the tool's own `parameters` say.
 
 | action | When to use | Key parameters |
 |---|---|---|
-| `exec` | Passthrough for any git subcommand: local operations the common verbs do not cover (`pull` / `stash` / `checkout -b` / `show` / `log --stat`). **It appends no signature**, pure passthrough | `cwd` required; `args` required (array, no shell interpolation) |
-| `commit` | Whenever a commit is to be produced, **always go through it** (`exec` appends no Co-authored-by). Author and Co-authored-by come from the settings page; automatic signing | `cwd` required; `message` required (via stdin, multi-line/Chinese text preserved losslessly); `paths` / `amend` / `allowEmpty` / `repo` / `branch` |
-| `push` | When local commits are to be sent to the remote. Authenticates with the App token when logged in (see "Remote credentials" below) | `cwd` required; `branch` / `remote` / `setUpstream` / `force` / `dryRun` |
+| `exec` | Passthrough for any git subcommand: local operations the common verbs do not cover (`pull` / `stash` / `checkout -b` / `show` / `log --stat`). **It appends no signature**, pure passthrough | `cwd` required (defaults to the session cwd); `args` required (array, no shell interpolation) |
+| `commit` | Whenever a commit is to be produced, **always go through it** (`exec` appends no Co-authored-by). Author and Co-authored-by come from the settings page; automatic signing | `cwd` required (defaults to the session cwd); `message` required (via stdin, multi-line/Chinese text preserved losslessly); `paths` / `amend` / `allowEmpty` / `repo` / `branch` |
+| `push` | When local commits are to be sent to the remote. Authenticates with the App token when logged in (see "Remote credentials" below) | `cwd` required (defaults to the session cwd); `branch` / `remote` / `setUpstream` / `force` / `dryRun` |
 
 The dividing line between `commit` and `exec` is **signature governance**: to get CoA and signing use
 `commit`, to get git's raw behaviour use `exec`. Read-only details such as `git diff` also go through
@@ -168,7 +168,7 @@ GitHub marked the commit Verified (`details.verified`).
 | `create` | Create a new repository (**only under the currently logged-in account**). Creating repositories under an organization is outside the capability surface, see "Capability boundary and escape hatch" | `name` required; `private` / `autoInit` / `gitignore` / `license` / `homepage` / `description` |
 | `clone` | When the repository is to **land on local disk** (the only way to produce "a local repository you can keep committing / pushing from"). Note that `cwd` here is the **parent directory** | `repo` required (not inferred); `cwd` required; `directory` / `branch` / `depth` |
 | `fork` | Fork someone else's repository into **your own account**. Forking into an organization is outside the capability surface | `repo` or `cwd`; `name` / `defaultBranchOnly` |
-| `sync` | Align a fork with upstream (local `fetch` + merge). **Touches only the local clone, does not push** — you still need `push` afterwards | `cwd` required; `branch` / `strategy` (`merge` / `ff-only` / `rebase`) / `remote` |
+| `sync` | Align a fork with upstream (local `fetch` + merge). **Touches only the local clone, does not push** — you still need `push` afterwards | `cwd` required (defaults to the session cwd); `branch` / `strategy` (`merge` / `ff-only` / `rebase`) / `remote` |
 | `gitignore` | Look up `.gitignore` template names before creating a repository (without `template` it lists all names; with it, it shows that template's body) | `template` optional; no other keys accepted |
 | `license` | Look up license template keys before creating a repository (the `license` parameter of `create` takes a value from here, e.g. `mit`) | `full` (by default lists only the three columns key / name / SPDX ID; `true` prints the full response); `timeoutSec` |
 | `read-dir` | Read the file listing of a directory in a **remote** repository (no need to clone first) | `repo` or `cwd`; `path` / `ref` |
@@ -201,8 +201,8 @@ token, so its author is `githana-app[bot]`; the same applies to `githana_issue(a
 | `close` | Close a PR (restorable with `reopen`). **Deletes neither the branch nor history** | `prNumber` may be omitted |
 | `reopen` | Reopen a closed PR | `prNumber` may be omitted |
 | `edit` | Change a PR's **metadata**: title / body / base branch / state bit | `title` / `body` / `base` / `state` — give at least one |
-| `revert` | Revert a **merged** PR (local revert + new branch + open the revert PR). If it was never merged there is nothing to revert | `cwd` required; `prNumber` required; `branch` / `title` / `body` / `draft` / `remote` |
-| `checkout` | **Fetch the PR's source branch to local and check it out** (when you need to change this PR's code on this machine) | `cwd` required; `prNumber` required; `branch` / `remote` / `force` |
+| `revert` | Revert a **merged** PR (local revert + new branch + open the revert PR). If it was never merged there is nothing to revert | `cwd` required (defaults to the session cwd); `prNumber` required; `branch` / `title` / `body` / `draft` / `remote` |
+| `checkout` | **Fetch the PR's source branch to local and check it out** (when you need to change this PR's code on this machine) | `cwd` required (defaults to the session cwd); `prNumber` required; `branch` / `remote` / `force` |
 | `lock` / `unlock` | Lock / unlock the conversation (blocks comments from non-collaborators) | `prNumber`; `lock` additionally has `reason` |
 | `update-branch` | **Merge the base branch into the PR's source branch** (the equivalent of the "Update branch" button) | `prNumber`; `expectedHeadSha` (optimistic concurrency guard) |
 
@@ -433,14 +433,19 @@ of habit, so they are spelled out separately.
 
 ## The cwd convention
 
-`cwd` is always the **absolute path of the repository** (e.g. `E:\\workspace\\my-repo`); there is no
-implicit working-directory inference.
+`cwd` is the **absolute path of the repository** (e.g. `E:\\workspace\\my-repo`). An explicit value
+always wins. On the verbs that require it, you may also omit it: the host then supplies the current
+session's cwd (App SDK 1.6 auto cwd, delivered as `context.workspace.cwd`). That fallback is the
+directory this session is actually working in, not a guess — and it only applies where the tool would
+otherwise have rejected the call for a missing `cwd`. On an older host, or from a channel with no
+session (a UI button), there is no session cwd and omitting it is still an error.
 
 | Verb | cwd |
 |---|---|
-| `githana_git`'s `exec` / `commit` / `push` | **required** |
-| `githana_repo`'s `clone` (**parent directory**) / `sync` | **required** |
-| `githana_pr`'s `checkout` / `revert` | **required** (git operations are to be done locally) |
+| `githana_git`'s `exec` / `commit` / `push` | **required** (may be omitted → current session cwd) |
+| `githana_repo`'s `clone` (**parent directory**) | **required, never defaulted** — it decides where files land |
+| `githana_repo`'s `sync` | **required** (may be omitted → current session cwd) |
+| `githana_pr`'s `checkout` / `revert` | **required** (git operations are to be done locally); may be omitted → current session cwd |
 | `githana_pr`'s `create` | effectively required (head takes its current branch; the `title` default reads it too) |
 | `githana_pr`'s `view` / `status` / `ready` etc. | optional, but required when you want the "PR associated with the current branch" default |
 | the remaining GitHub verbs | optional (used only when `repo` was not passed, to infer the repository from the git remote) |
