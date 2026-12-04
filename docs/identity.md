@@ -62,6 +62,10 @@ GitHub 只在请求认证为 App 且不带自定义 author / committer / 签名�
 - 变更取自 index（传 `paths` 时先 `git add`，不传就用已暂存内容），上传 blob 后以 App 身份建
   tree / commit，不传 author / committer，GitHub 自动代签；内容一律经 git 读取，不直读文件
   系统（宿主权限模型只给 App 自己的目录读写权，用户仓库不一定在里面）；
+- **提交与移分支合成一笔**：实现上有两条路。常规走 GraphQL `createCommitOnBranch`（一次 mutation
+  完成建提交 + 移分支，`expectedHeadOid` 原子校验父提交）；文件模式不全是 100644（可执行位 /
+  符号链接）或内联内容超过 500KB 时回落 Git Data API（blob → tree → commit → 移 ref）。
+  快路径不只是快：它把「提交对象建了、分支没移」那个中间态从代码里消掉了。
 - 完成后本地分支快进（fetch + merge --ff-only）；`details.verified` 回报 GitHub 的验证结果。
 - **耗时与“到底提交了没有”**：一次 API 提交是好几跳请求，宿主对一次工具回调只给 30 秒，
   超过就回 timeout 而 App 这边还在跑。所以：纯 JSON 的请求走常驻 REST worker（省掉每跳一次
