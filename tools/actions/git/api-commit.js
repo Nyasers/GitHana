@@ -19,12 +19,27 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { runCli, runCliToFile, MAX_OUTPUT_BYTES as MAX_CAPTURE_BYTES } from "../../lib/exec.js";
 import { callRest } from "../../lib/rest.js";
 import { getInstallationToken } from "../../../lib/app-auth.js";
 
 /** 单文件上限（字节）：GitHub blob API 的请求体上限留出 base64 膨胀余量。 */
 const MAX_FILE_BYTES = 40 * 1024 * 1024;
+
+/**
+ * 收尾（本地快进 + 读回验证）的硬截止（毫秒，从本次调用开始算）。
+ *
+ * 宿主只给 30 秒，回执还要经一层 RPC：留 4 秒余量。过了这个点就不再等任何收尾——
+ * 它们都不是“提交成没成”的判据，而回执能不能发回去才是。
+ */
+const TAIL_DEADLINE_MS = 26_000;
+
+/**
+ * 建提交对象前的闸门（毫秒）：到这里已经花掉这么多，就不建了。
+ * 建了提交对象才有“已提交但回执丢了”这种说不清的状态；没建就是干净的“什么都没提交”。
+ */
+const PRE_COMMIT_GUARD_MS = 20_000;
 
 /** 从 callRest 回执取第一条；失败抛出带 HTTP 状态的可读错误。 */
 function firstResult(reply, what) {
@@ -217,6 +232,230 @@ async function collectChanges(cwd, paths) {
 }
 
 /**
+ * 分步计时：宿主对一次工具回调只给 30 秒（超过就回 timeout，App 这边还在跑），
+ * 所以「这条链花在哪一步」必须能从回执里读出来，而不是靠猜。
+ * 只记毫秒数，键是阶段名；失败的调用也带上已走过的阶段。
+ */
+function makeTimer() {
+  const timings = {};
+  const t0 = Date.now();
+  return {
+    timings,
+    /** 记一个时长（步与步之间各自量）。 */
+    mark(name, ms) {
+      timings[name] = ms;
+    },
+    total() {
+      return Date.now() - t0;
+    },
+  };
+}
+
+/** 一行可读的耗时摘要（按耗时降序，只列 >= 200ms 的步）。 */
+function timingLine(timings, total) {
+  const parts = Object.entries(timings || {})
+    .filter(([, ms]) => typeof ms === "number" && ms >= 200)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, ms]) => k + " " + (ms / 1000).toFixed(1) + "s");
+  const head = "timing: " + (total / 1000).toFixed(1) + "s total";
+  return parts.length ? head + " (" + parts.join(" · ") + ")" : head;
+}
+
+/**
+ * ── 提交日志（commit journal）──
+ *
+ * 为什么需要：宿主对一次工具回调只给 30 秒。超过就回 `callback.tools.execute timed out`，
+ * 而 **App 这边并没有停**：它可能继续把提交对象建完、把分支移过去。于是调用方看到的是
+ * “不知道成没成”，而真相只能从远端读回来。
+ *
+ * 光在失败分支里探一次不够——宿主超时时根本走不到我们的失败分支（回调已结束）。所以把
+ * “我建了这个提交、它该把分支从 parent 移到 new”落成一条盘上记录：下一次调用看到分支
+ * 不在本地 HEAD 上时，先拿它对账，就能把“已提交但回执丢了”与“什么都没提交”区分开。
+ *
+ * 只记坐标（repo / branch / parent / new），不记内容、不记令牌。写入时机是提交对象建完、
+ * 移分支之前；分支移成功就删掉。残留的记录是“上次没走完”的证据，不是垃圾。
+ */
+const JOURNAL_DIR = "commit-journal";
+
+/** 一条日志的文件路径（repo+branch 的稳定指纹）；dataDir 不可用时返回 null（不落盘）。 */
+function journalFile(dataDir, repoLabel, branch) {
+  if (!dataDir) return null;
+  const key = createHash("sha1").update(repoLabel + "@" + branch).digest("hex").slice(0, 16);
+  return path.join(dataDir, JOURNAL_DIR, key + ".json");
+}
+
+/** 写一条日志（失败不影响提交：它只是对账用的旁证）。 */
+function writeJournal(dataDir, entry) {
+  const file = journalFile(dataDir, entry.repo, entry.branch);
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(entry, null, 2) + "\n", "utf8");
+  } catch {
+    /* 落不下盘就不落：对账退化成“只能当场探一次” */
+  }
+}
+
+/** 读一条日志；没有或读不动返回 null。 */
+function readJournal(dataDir, repoLabel, branch) {
+  const file = journalFile(dataDir, repoLabel, branch);
+  if (!file) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    return raw && typeof raw === "object" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 删掉日志（分支已移成功，或记录已过时）。 */
+function clearJournal(dataDir, repoLabel, branch) {
+  const file = journalFile(dataDir, repoLabel, branch);
+  if (!file) return;
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    /* 已经不在了 */
+  }
+}
+
+/**
+ * 对账：上一次（或本次）建的提交到底落到分支上没有？
+ *
+ * @returns {Promise<{ landed: boolean|null, hash: string|null, note: string|null }>}
+ *   landed=true  → 分支 tip 就是那条提交；hash 是它的 sha。
+ *   landed=false → 分支 tip 还在 parent（提交对象可能建了，但分支没动）。
+ *   landed=null  → 分支已被别的提交推动，对不上号。
+ */
+async function reconcile(dataDir, { repoLabel, branch, parentSha, remoteSha }) {
+  const journal = readJournal(dataDir, repoLabel, branch);
+  if (!journal) {
+    return {
+      landed: false,
+      hash: null,
+      note:
+        "nothing was recorded for this branch: either the commit never got as far as creating a commit object, " +
+        "or it went through the local channel.",
+    };
+  }
+  if (journal.parentSha && parentSha && journal.parentSha !== parentSha) {
+    // 记录不是基于当前 HEAD 的（上一轮早已过去）：它对不上本次，也说明不了本次。
+    clearJournal(dataDir, repoLabel, branch);
+    return { landed: null, hash: null, note: "a stale record from an earlier commit was discarded; it did not match this HEAD." };
+  }
+  if (journal.newSha && remoteSha && journal.newSha === remoteSha) {
+    clearJournal(dataDir, repoLabel, branch);
+    return {
+      landed: true,
+      hash: journal.newSha,
+      note:
+        "the branch tip is exactly the commit that was created" +
+        (journal.subject ? " (\"" + journal.subject + "\")" : "") +
+        ", so that commit did land — only the receipt was lost.",
+    };
+  }
+  if (journal.parentSha && remoteSha && journal.parentSha === remoteSha) {
+    return {
+      landed: false,
+      hash: null,
+      note:
+        "the branch tip is still the parent commit (" + String(journal.parentSha).slice(0, 7) + "): the commit object exists but the branch was not moved, so nothing was committed.",
+    };
+  }
+  return {
+    landed: null,
+    hash: null,
+    note: "the branch has moved to " + String(remoteSha || "?").slice(0, 7) + ", which is neither the parent nor the recorded commit: the outcome cannot be decided from here.",
+  };
+}
+
+/** 读远端分支 tip；读不到返回 { sha: null, error }（不抛，调用方拼文案）。 */
+async function readRemoteTip(apiBase, branchPath, token) {
+  const r = await callRest([{ method: "GET", url: apiBase + "/git/ref/heads/" + branchPath }], { token });
+  if (!r.ok) return { sha: null, error: r.message || "the REST call failed" };
+  const first = r.results[0];
+  if (!first || !first.ok) {
+    const detail = first && first.json && first.json.message ? String(first.json.message) : String((first && first.text) || "").slice(0, 200);
+    return { sha: null, error: "HTTP " + (first ? first.status : "?") + ": " + (detail || "no response body") };
+  }
+  const sha = first.json && first.json.object && first.json.object.sha ? String(first.json.object.sha) : null;
+  return { sha, error: sha ? null : "GitHub returned no ref sha" };
+}
+
+/**
+ * 本地快进到远端新提交（fetch + merge --ff-only）。
+ * 与「读回验证状态」互不依赖，调用方把它们并发跑。
+ */
+async function syncLocal(cwd, targetBranch, sameAsOrigin, repoLabel) {
+  if (!sameAsOrigin) {
+    return {
+      synced: false,
+      syncNote:
+        "the commit went to " +
+        repoLabel +
+        ", which is not this clone's origin, so the local branch was not fast-forwarded.",
+      timings: {},
+    };
+  }
+  const tFetch = Date.now();
+  const fetchR = await runCli("git", ["fetch", "origin", targetBranch], { cwd, timeoutSec: 120 });
+  const timings = { localFetch: Date.now() - tFetch };
+  if (!fetchR.ok) {
+    return {
+      synced: false,
+      syncNote:
+        "git fetch origin " + targetBranch + " failed: " + String(fetchR.stderr || fetchR.message || "").split("\n")[0],
+      timings,
+    };
+  }
+  // 快进只能移动「当前 checkout 的分支」；在 main 上提交到 feature 时 merge 会把 main 带走。
+  const cur = await runCli("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd });
+  const onTarget = cur.ok && String(cur.stdout || "").trim() === targetBranch;
+  if (!onTarget) {
+    return {
+      synced: false,
+      syncNote:
+        "the commit is on " +
+        repoLabel +
+        "@" +
+        targetBranch +
+        ", but the checked-out branch is " +
+        (cur.ok ? String(cur.stdout || "").trim() : "unknown") +
+        "; fetched without moving any local branch.",
+      timings,
+    };
+  }
+  const tMerge = Date.now();
+  const mergeR = await runCli("git", ["merge", "--ff-only", "FETCH_HEAD"], { cwd });
+  timings.localMerge = Date.now() - tMerge;
+  if (mergeR.ok) return { synced: true, syncNote: null, timings };
+
+  // 快进失败但确实是同一条历史（HEAD 是新的祖先）：典型场景是「提交内容还在工作区里」——
+  // 上一次调用超时后分支已经在远端了，而本地那个文件还带着刚提交的修改，merge 会拒掉。
+  // 这时用 `reset --soft` 只把分支指针移过去：索引与工作区一概不碰，未提交的改动原样保留，
+  // 而本次提交涉及的那些路径本来就等于新提交的内容。
+  const ancestor = await runCli("git", ["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"], { cwd });
+  if (ancestor.ok) {
+    const soft = await runCli("git", ["reset", "--soft", "FETCH_HEAD"], { cwd });
+    if (soft.ok) {
+      return {
+        synced: true,
+        syncNote:
+          "the local branch was moved to the new commit without touching the working tree " +
+          "(the fast-forward merge was refused because the committed files are still modified locally; your uncommitted changes are intact)",
+        timings,
+      };
+    }
+  }
+
+  return {
+    synced: false,
+    syncNote: "fetched, but the local fast-forward failed: " + String(mergeR.stderr || mergeR.message || "").split("\n")[0],
+    timings,
+  };
+}
+
+/**
  * 用 API 创建一次提交。
  *
  * @param {object} args
@@ -226,9 +465,26 @@ async function collectChanges(cwd, paths) {
  * @param {string} [args.repo] owner/name；缺省从 origin 解析
  * @param {string} [args.branch] 目标分支；缺省当前分支
  * @param {string} args.dataDir App 数据目录（读签发服务地址与 secret）
- * @returns {Promise<{ hash: string, branch: string, owner: string, repo: string, files: string[], verified: boolean|null }>}
+ * @param {(line: string) => void} [args.log] App 日志出口（宿主超时时回执到不了调用方，日志是唯一现场）
+ * @returns {Promise<{
+ *   outcome: "committed" | "previous-commit-landed",
+ *   hash: string, branch: string, owner: string, repo: string, files: string[],
+ *   verified: boolean|null, synced: boolean, syncNote: string|null,
+ *   timings: object, elapsedMs: number, timingLine: string
+ * }>}
+ *   `outcome` 是“到底提交了没有”的结论：`committed` = 本次建的提交已在分支上；
+ *   `previous-commit-landed` = 本次没建新提交，因为上一次（回执丢了的那次）其实已经落了。
  */
-export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir }) {
+export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir, log }) {
+  const timer = makeTimer();
+  /** 慢提交的耗时只在这里留一份：宿主超时时回执根本到不了调用方，日志是唯一的现场。 */
+  const note = (line) => {
+    try {
+      if (typeof log === "function") log("info", line);
+    } catch {
+      /* 日志失败无所谓 */
+    }
+  };
   const { owner, repo: name } = await resolveRepo(cwd, repo);
   const repoLabel = owner + "/" + name;
 
@@ -260,34 +516,20 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir 
     throw new Error("the current checkout is detached; pass branch explicitly for an API commit.");
   }
 
-  const tokenInfo = await getInstallationToken({ dataDir, owner, repo: name });
-  const token = tokenInfo.token;
   const apiBase = "https://api.github.com/repos/" + owner + "/" + name;
   const branchPath = targetBranch.split("/").map(encodeURIComponent).join("/");
 
-  // 远端 tip 必须等于本地 HEAD：否则这次 API 提交会把远端历史改成基于旧 tip 的分叉。
-  const refReply = await callRest(
-    [{ method: "GET", url: apiBase + "/git/ref/heads/" + branchPath }],
-    { token },
-  );
-  let ref;
-  try {
-    ref = firstResult(refReply, "reading the remote branch");
-  } catch (e) {
-    if (e.status === 404) {
-      throw new Error(
-        "branch " + targetBranch + " does not exist on " + repoLabel + ": push the local branch first, then retry the API commit.",
-      );
-    }
-    throw e;
-  }
-  const remoteSha = ref.json && ref.json.object && ref.json.object.sha ? String(ref.json.object.sha) : "";
-  if (remoteSha !== headSha) {
-    throw new Error(
-      "local HEAD (" + headSha.slice(0, 7) + ") is not at the remote tip of " + targetBranch + " (" + (remoteSha || "?") + "): " +
-        "push or pull first. An API commit is built on the remote tip, so a mismatch would fork the branch.",
-    );
-  }
+  // 换 installation token 与「把本地变更集读出来」互不依赖，同时开跑：
+  // 前者是一次外部往返（签发服务），后者是几个 git 子进程。串着跑白白多花一两秒，
+  // 而这个窗口本来就只有 30 秒。
+  const tToken = Date.now();
+  let tokenMs = 0;
+  const tokenPromise = getInstallationToken({ dataDir, owner, repo: name }).then((info) => {
+    tokenMs = Date.now() - tToken;
+    return info;
+  });
+  // 本地那一段提前报错时这张 promise 可能没人接：别让它变成未处理的拒绝。
+  tokenPromise.catch(() => {});
 
   // paths 模式先入 index：内容从 index 取（见 readStagedFile），不读文件系统。
   if (paths.length) {
@@ -316,7 +558,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir 
     }
   }
 
-  // 1) 上传 blob（删除项不需要内容）
+  // 读 index 里的内容（删除项不需要内容）
   const uploadable = [];
   for (const c of changes) {
     if (c.status === "D") continue;
@@ -327,35 +569,101 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir 
     uploadable.push({ path: c.path, ...file });
   }
 
-  const blobShas = new Map();
-  if (uploadable.length > 0) {
-    const blobReply = await callRest(
-      uploadable.map((f, i) => ({
-        id: i,
-        method: "POST",
-        url: apiBase + "/git/blobs",
-        json: { content: f.content.toString("base64"), encoding: "base64" },
-      })),
-      { token },
-    );
-    if (!blobReply.ok) throw new Error("uploading blobs failed: " + (blobReply.message || ""));
-    for (const r of blobReply.results) {
-      if (!r.ok) {
-        const detail = r.json && r.json.message ? String(r.json.message) : String(r.text || "").slice(0, 300);
-        throw new Error("uploading blob for " + (uploadable[r.id] ? uploadable[r.id].path : "?") + " failed (HTTP " + r.status + "): " + detail);
-      }
-      blobShas.set(uploadable[r.id].path, r.json.sha);
+  // 1) 一批发出去：远端 tip + 全部 blob。
+  //    两者互不依赖（blob 只认内容），并成一批就是少一次进程往返。
+  //    tip 不对时这批 blob 会白传（悬空对象，GitHub 自己回收），代价远小于多一跳。
+  const tokenInfo = await tokenPromise;
+  timer.mark("token", tokenMs);
+  const token = tokenInfo.token;
+
+  const tRemote = Date.now();
+  const batch = [{ id: "ref", method: "GET", url: apiBase + "/git/ref/heads/" + branchPath }];
+  uploadable.forEach((f, i) => {
+    batch.push({
+      id: "blob:" + i,
+      method: "POST",
+      url: apiBase + "/git/blobs",
+      json: { content: f.content.toString("base64"), encoding: "base64" },
+    });
+  });
+  const batchReply = await callRest(batch, { token });
+  timer.mark("remoteRefAndBlobs", Date.now() - tRemote);
+  if (!batchReply.ok) throw new Error("reading the remote branch and uploading blobs failed: " + (batchReply.message || ""));
+  const byId = new Map();
+  for (const r of batchReply.results) byId.set(String(r.id), r);
+
+  const ref = byId.get("ref");
+  if (!ref) throw new Error("the REST worker did not return the remote branch lookup (internal error).");
+  if (!ref.ok) {
+    const detail = ref.json && ref.json.message ? String(ref.json.message) : String(ref.text || "").slice(0, 300);
+    if (ref.status === 404) {
+      throw new Error(
+        "branch " + targetBranch + " does not exist on " + repoLabel + ": push the local branch first, then retry the API commit.",
+      );
     }
+    throw new Error("reading the remote branch failed (HTTP " + ref.status + "): " + (detail || "no response body"));
+  }
+  const remoteSha = ref.json && ref.json.object && ref.json.object.sha ? String(ref.json.object.sha) : "";
+  if (remoteSha !== headSha) {
+    // 先对账：上一次调用是不是已经落了（典型：宿主回了 timeout，而这条链其实跑完了）。
+    const verdict = await reconcile(dataDir, {
+      repoLabel,
+      branch: targetBranch,
+      parentSha: headSha,
+      remoteSha,
+    });
+    if (verdict.landed === true) {
+      const sync = await syncLocal(cwd, targetBranch, sameAsOrigin, repoLabel);
+      return {
+        outcome: "previous-commit-landed",
+        hash: verdict.hash,
+        branch: targetBranch,
+        owner,
+        repo: name,
+        files: [],
+        verified: null,
+        synced: sync.synced,
+        syncNote: sync.syncNote,
+        reconcileNote: verdict.note,
+        timings: timer.timings,
+        elapsedMs: timer.total(),
+        timingLine: timingLine(timer.timings, timer.total()),
+      };
+    }
+    throw new Error(
+      "local HEAD (" + headSha.slice(0, 7) + ") is not at the remote tip of " + targetBranch + " (" + (remoteSha || "?") + "): " +
+        "push or pull first. An API commit is built on the remote tip, so a mismatch would fork the branch." +
+        (verdict.note ? "\n" + verdict.note : ""),
+    );
   }
 
-  // 2) 父提交的 tree
-  const parentReply = await callRest(
-    [{ method: "GET", url: apiBase + "/git/commits/" + encodeURIComponent(headSha) }],
-    { token },
-  );
-  const parent = firstResult(parentReply, "reading the parent commit");
-  const baseTree = parent.json && parent.json.tree && parent.json.tree.sha ? String(parent.json.tree.sha) : "";
-  if (!baseTree) throw new Error("GitHub did not return the parent tree for " + headSha.slice(0, 7) + ".");
+  const blobShas = new Map();
+  for (let i = 0; i < uploadable.length; i += 1) {
+    const r = byId.get("blob:" + i);
+    if (!r) throw new Error("the REST worker did not return the upload result for " + uploadable[i].path + " (internal error).");
+    if (!r.ok) {
+      const detail = r.json && r.json.message ? String(r.json.message) : String(r.text || "").slice(0, 300);
+      throw new Error("uploading blob for " + uploadable[i].path + " failed (HTTP " + r.status + "): " + detail);
+    }
+    blobShas.set(uploadable[i].path, r.json.sha);
+  }
+
+  // 2) 父提交的 tree：本地就有（远端 tip 已核对等于本地 HEAD），不必再问 GitHub 一次。
+  const tParent = Date.now();
+  let baseTree = "";
+  const localTree = await runCli("git", ["rev-parse", "HEAD^{tree}"], { cwd });
+  if (localTree.ok) baseTree = String(localTree.stdout || "").trim();
+  if (!baseTree) {
+    // 本地读不到才回落 API（异常仓库状态）；正常路径不该走到这里。
+    const parentReply = await callRest(
+      [{ method: "GET", url: apiBase + "/git/commits/" + encodeURIComponent(headSha) }],
+      { token },
+    );
+    const parent = firstResult(parentReply, "reading the parent commit");
+    baseTree = parent.json && parent.json.tree && parent.json.tree.sha ? String(parent.json.tree.sha) : "";
+  }
+  timer.mark("parentTree", Date.now() - tParent);
+  if (!baseTree) throw new Error("cannot determine the parent tree for " + headSha.slice(0, 7) + ".");
 
   const entries = changes.map((c) => {
     if (c.status === "D") return { path: c.path, mode: "100644", type: "blob", sha: null };
@@ -363,15 +671,29 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir 
     return { path: c.path, mode: f ? f.mode : "100644", type: "blob", sha: blobShas.get(c.path) };
   });
 
+  const tTree = Date.now();
   const treeReply = await callRest(
     [{ method: "POST", url: apiBase + "/git/trees", json: { base_tree: baseTree, tree: entries } }],
     { token },
   );
+  timer.mark("tree", Date.now() - tTree);
   const tree = firstResult(treeReply, "creating the tree");
   const treeSha = tree.json && tree.json.sha ? String(tree.json.sha) : "";
   if (!treeSha) throw new Error("GitHub did not return a tree sha.");
 
   // 3) 提交对象：不传 author / committer / signature，GitHub 用 App bot 身份并代签。
+  // 窗口检查：到这里已经花掉的时间如果逼近宿主那 30 秒，就**别**建提交对象——
+  // 建了之后回执丢掉的概率很高，而“什么都没建”是一个能干净重试的状态。
+  if (timer.total() > PRE_COMMIT_GUARD_MS) {
+    throw new Error(
+      "aborted before creating the commit object: " +
+        (timer.total() / 1000).toFixed(1) +
+        "s of the host's 30s callback window were already spent on the round trips before this point. " +
+        "Nothing was committed, so it is safe to retry when the network settles. " +
+        timingLine(timer.timings, timer.total()),
+    );
+  }
+  const tCommit = Date.now();
   const commitReply = await callRest(
     [{
       method: "POST",
@@ -380,11 +702,24 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir 
     }],
     { token },
   );
+  timer.mark("commitObject", Date.now() - tCommit);
   const commit = firstResult(commitReply, "creating the commit");
   const newSha = commit.json && commit.json.sha ? String(commit.json.sha) : "";
   if (!newSha) throw new Error("GitHub did not return the new commit sha.");
 
-  // 4) 快进远端分支
+  // 4) 落一条对账记录，再把远端分支移过去。
+  //    记录写在「提交对象已存在、分支还没移」这个窗口之前，是因为超时/丢回执就发生在这个窗口里：
+  //    下次调用拿它对账，能区分「已提交」与「什么都没提交」。
+  writeJournal(dataDir, {
+    repo: repoLabel,
+    branch: targetBranch,
+    parentSha: headSha,
+    newSha,
+    subject: String(message || "").split("\n")[0] || "",
+    createdAt: new Date().toISOString(),
+  });
+
+  const tRefUpdate = Date.now();
   const updateReply = await callRest(
     [{
       method: "PATCH",
@@ -393,84 +728,83 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir 
     }],
     { token },
   );
+  timer.mark("refUpdate", Date.now() - tRefUpdate);
   try {
     firstResult(updateReply, "updating the remote branch");
   } catch (e) {
+    // 失败分支里探一次：这次到底是「没提交」还是「提交了、分支没动」。
+    const tip = await readRemoteTip(apiBase, branchPath, token);
+    const verdict = tip.sha
+      ? await reconcile(dataDir, { repoLabel, branch: targetBranch, parentSha: headSha, remoteSha: tip.sha })
+      : null;
     throw new Error(
       e.message +
-        "\nThe commit object " + newSha + " exists but the branch was not moved (it may have advanced concurrently). Re-run after fetching.",
+        "\nThe commit object " + newSha + " exists but the branch was not moved (it may have advanced concurrently). Re-run after fetching." +
+        (verdict && verdict.note ? "\n" + verdict.note : ""),
     );
   }
 
-  // 5) 本地快进到新提交；内容与工作树一致，正常不会碰工作区文件。
-  let synced = false;
-  let syncNote = null;
-  if (!sameAsOrigin) {
-    syncNote =
-      "the commit went to " +
-      repoLabel +
-      ", which is not this clone's origin, so the local branch was not fast-forwarded.";
-  } else {
-    const fetchR = await runCli("git", ["fetch", "origin", targetBranch], { cwd, timeoutSec: 120 });
-    if (fetchR.ok) {
-      // 快进只能移动「当前 checkout 的分支」；在 main 上提交到 feature 时 merge 会把 main 带走。
-      const cur = await runCli("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd });
-      const onTarget = cur.ok && String(cur.stdout || "").trim() === targetBranch;
-      if (!onTarget) {
-        synced = false;
-        syncNote =
-          "the commit is on " +
-          repoLabel +
-          "@" +
-          targetBranch +
-          ", but the checked-out branch is " +
-          (cur.ok ? String(cur.stdout || "").trim() : "unknown") +
-          "; fetched without moving any local branch.";
-      } else {
-        const mergeR = await runCli("git", ["merge", "--ff-only", "FETCH_HEAD"], { cwd });
-        synced = mergeR.ok;
-        if (!mergeR.ok) {
-          syncNote =
-            "fetched, but the local fast-forward failed: " +
-            String(mergeR.stderr || mergeR.message || "").split("\n")[0];
-        }
-      }
-    } else {
-      syncNote =
-        "git fetch origin " +
-        targetBranch +
-        " failed: " +
-        String(fetchR.stderr || fetchR.message || "").split("\n")[0];
+  // 5) 收尾两件事互不依赖：本地快进与读回验证状态并发跑，省一跳的时间。
+  //    （验证按 oid 查，不要求提交已被分支引用。）
+  const tTail = Date.now();
+  // 本地快进跑完就把对账记录删掉；跑不完（或没跑成）就留着，给下一次提交对账用。
+  const syncPromise = syncLocal(cwd, targetBranch, sameAsOrigin, repoLabel).then((r) => {
+    if (r.synced || !sameAsOrigin) clearJournal(dataDir, repoLabel, targetBranch);
+    return r;
+  });
+  syncPromise.catch(() => {});
+  const verifyPromise = (async () => {
+    // REST 的 GET /commits/{sha} 对 bot 提交不返回 verification；GraphQL 的 Commit.signature
+    // 才是稳定来源（即使提交尚未被分支引用也能查）。
+    try {
+      const gqlReply = await callRest(
+        [{
+          method: "POST",
+          url: "https://api.github.com/graphql",
+          json: {
+            query:
+              "query($owner:String!,$name:String!,$oid:GitObjectID!){ repository(owner:$owner,name:$name){ object(oid:$oid){ ... on Commit { signature { isValid state } } } } }",
+            variables: { owner, name, oid: newSha },
+          },
+        }],
+        { token },
+      );
+      const g = gqlReply.results && gqlReply.results[0];
+      const sig = g && g.ok && g.json && g.json.data && g.json.data.repository && g.json.data.repository.object
+        ? g.json.data.repository.object.signature
+        : null;
+      if (sig && typeof sig.isValid === "boolean") return sig.isValid;
+    } catch {
+      /* 读不回验证状态不影响提交本身 */
     }
-  }
+    return null;
+  })();
+  // 宿主只给一次工具回调 30 秒。本地快进要走远程 helper（一个 node 进程 + 一次 TLS），
+  // 实测 6-7 秒，慢网络下更久——而它是**可以后补**的一步：分支已经在远端了。
+  // 读回验证同理（只影响“有没有 Verified 这一行字”）。所以两者共享一个到 TAIL_DEADLINE 的预算，
+  // 到点就先回执，说清楚哪些还没做完。
+  const tailBudgetMs = Math.max(0, TAIL_DEADLINE_MS - timer.total());
+  const bounded = (p) =>
+    Promise.race([
+      p,
+      new Promise((resolve) => {
+        const t = setTimeout(() => resolve(null), tailBudgetMs);
+        t.unref?.();
+      }),
+    ]);
+  const [sync, verified] = await Promise.all([bounded(syncPromise), bounded(verifyPromise)]);
+  timer.mark("tail", Date.now() - tTail);
+  if (sync) for (const [k, v] of Object.entries(sync.timings || {})) timer.mark(k, v);
+  note("API commit " + newSha.slice(0, 7) + " on " + repoLabel + "@" + targetBranch + ": " + timingLine(timer.timings, timer.total()));
 
-  // 6) 读回验证状态（Verified 是这条路的目的，必须确认而不是假定）。
-  // REST 的 GET /commits/{sha} 对 bot 提交不返回 verification；GraphQL 的 Commit.signature
-  // 才是稳定来源（即使提交尚未被分支引用也能查）。
-  let verified = null;
-  try {
-    const gqlReply = await callRest(
-      [{
-        method: "POST",
-        url: "https://api.github.com/graphql",
-        json: {
-          query:
-            "query($owner:String!,$name:String!,$oid:GitObjectID!){ repository(owner:$owner,name:$name){ object(oid:$oid){ ... on Commit { signature { isValid state } } } } }",
-          variables: { owner, name, oid: newSha },
-        },
-      }],
-      { token },
-    );
-    const g = gqlReply.results && gqlReply.results[0];
-    const sig = g && g.ok && g.json && g.json.data && g.json.data.repository && g.json.data.repository.object
-      ? g.json.data.repository.object.signature
-      : null;
-    if (sig && typeof sig.isValid === "boolean") verified = sig.isValid;
-  } catch {
-    /* 读不回验证状态不影响提交本身 */
-  }
+  const synced = Boolean(sync && sync.synced);
+  const syncNote = sync
+    ? sync.syncNote
+    : "the local fast-forward is still running in the background (git fetch had not returned when the callback window closed); " +
+      "the commit is on the remote branch, and the next commit reconciles the local branch automatically";
 
   return {
+    outcome: "committed",
     hash: newSha,
     branch: targetBranch,
     owner,
@@ -479,5 +813,8 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir 
     verified,
     synced,
     syncNote,
+    timings: timer.timings,
+    elapsedMs: timer.total(),
+    timingLine: timingLine(timer.timings, timer.total()),
   };
 }

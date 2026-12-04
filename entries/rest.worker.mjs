@@ -63,6 +63,14 @@
  * `target_exists` / `target_unwritable` / `body_read_failed` / `download_truncated`）与 `size`，
  * 供 App 侧拼可读文案。
  * stdout 只有一行 JSON；诊断一律走 stderr（App 侧只解析 stdout）。
+ *
+ * ## `--serve`：常驻模式（一行一批）
+ *
+ * 默认（无旗标）是「读 stdin 到 EOF → 跑一批 → 打一行结果 → 退」。带 `--serve` 时变成常驻：
+ * stdin 按行读，每行一个 `{ token, requests }` 批，每批做完打一行结果，顺序即回执顺序；
+ * stdin 关闭就退。App 侧（tools/lib/rest.js）对纯 JSON 的批走常驻进程，就为省掉每跳一次
+ * TLS 握手（本机实测冷启动 2.5–7.2 秒/跳，常驻后 1.1–1.3 秒/跳）。
+ * 带 `file` / `toFile` 的批仍按批 spawn：本地目录放行是 spawn 时按批定的，进程起来后不再变。
  */
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -698,7 +706,60 @@ async function executeOne(req, token) {
   return last;
 }
 
+/**
+ * 一次批：把一批请求顺序执行完，返回结果数组。
+ * 一次性模式与常驻模式共用这一份，不写两套。
+ */
+async function runBatch(input) {
+  const token = typeof input.token === "string" ? input.token : "";
+  const requests = Array.isArray(input.requests) ? input.requests : [];
+  const results = [];
+  for (const req of requests) {
+    results.push(await executeOne(req && typeof req === "object" ? req : {}, token));
+  }
+  return { results };
+}
+
+/**
+ * 常驻模式（`--serve`）：stdin 按行读批、stdout 按行回执，一批一行。
+ *
+ * 为什么是行而不是长度前缀：批的体是 JSON（不含裸换行），按行定界最简且能随手用肉眼调。
+ * 顺序即回执顺序：一批做完才读下一行，所以 App 侧按 FIFO 配对就行。
+ * stdin 关闭（App 侧回收或进程收尾）时自然退出。
+ */
+async function serve() {
+  let buf = "";
+  for await (const chunk of process.stdin) {
+    buf += chunk.toString("utf8");
+    for (;;) {
+      const nl = buf.indexOf("\n");
+      if (nl < 0) break;
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let input = null;
+      try {
+        input = JSON.parse(line);
+      } catch (e) {
+        console.log(JSON.stringify({ fatal: "stdin line is not JSON: " + String((e && e.message) || e) }));
+        continue;
+      }
+      let out;
+      try {
+        out = await runBatch(input && typeof input === "object" ? input : {});
+      } catch (e) {
+        out = { fatal: String((e && e.message) || e) };
+      }
+      console.log(JSON.stringify(out));
+    }
+  }
+}
+
 async function main() {
+  if (process.argv.includes("--serve")) {
+    await serve();
+    return;
+  }
   const raw = await readStdin();
   let input;
   try {
@@ -707,13 +768,7 @@ async function main() {
     console.log(JSON.stringify({ fatal: "stdin is not JSON: " + String((e && e.message) || e) }));
     return;
   }
-  const token = typeof input.token === "string" ? input.token : "";
-  const requests = Array.isArray(input.requests) ? input.requests : [];
-  const results = [];
-  for (const req of requests) {
-    results.push(await executeOne(req && typeof req === "object" ? req : {}, token));
-  }
-  console.log(JSON.stringify({ results }));
+  console.log(JSON.stringify(await runBatch(input && typeof input === "object" ? input : {})));
 }
 
 main().catch((e) => {
