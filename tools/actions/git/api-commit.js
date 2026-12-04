@@ -503,6 +503,20 @@ async function syncLocal(cwd, targetBranch, sameAsOrigin, repoLabel) {
 }
 
 /**
+ * 单请求超时（毫秒）：底 15 秒，大文件按体积放宽（每 MB 再给 3 秒）。
+ *
+ * 为什么要单给：worker 的缺省是 30 秒。实测有过一批 6 个 blob 卡了 26–31 秒的时侯
+ * （同一个 worker 闲几分钟后再用就卡，换一条新连接就回到 2 秒）——一个卡住的请求能把
+ * 整条链拖过了窗口。给它一个比窗口短得多的上限，卡住时宁可早死也不把 30 秒耗光。
+ */
+const BLOB_TIMEOUT_FLOOR_MS = 15_000;
+
+function blobTimeoutMs(bytes) {
+  const mb = Math.ceil(Number(bytes || 0) / (1024 * 1024));
+  return Math.max(BLOB_TIMEOUT_FLOOR_MS, mb * 3000);
+}
+
+/**
  * 用 API 创建一次提交。
  *
  * @param {object} args
@@ -636,13 +650,16 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
   const token = tokenInfo.token;
 
   const tRemote = Date.now();
-  const batch = [{ id: "ref", method: "GET", url: apiBase + "/git/ref/heads/" + branchPath }];
+  const batch = [
+    { id: "ref", method: "GET", url: apiBase + "/git/ref/heads/" + branchPath, timeoutMs: BLOB_TIMEOUT_FLOOR_MS },
+  ];
   uploadable.forEach((f, i) => {
     batch.push({
       id: "blob:" + i,
       method: "POST",
       url: apiBase + "/git/blobs",
       json: { content: f.content.toString("base64"), encoding: "base64" },
+      timeoutMs: blobTimeoutMs(f.content.length),
     });
   });
   // 并发 4：这一批里 ref 读与各 blob 上传互不依赖（blob 只认内容）。
