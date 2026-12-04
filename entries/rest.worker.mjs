@@ -42,9 +42,13 @@
  *
  *   stdin : { token, requests: [ { id?, method?, url, headers?, json?, form?, body?, file?,
  *                                 hashFile?, contentType?, maxFileBytes?, toFile?, overwrite?,
- *                                 auth?, timeoutMs?, paginate?, maxPages? } ] }
+ *                                 auth?, timeoutMs?, paginate?, maxPages? } ], concurrency? }
  *   stdout: { results: [ { id?, ok, status, json, text, truncated, pages?, link?, bytes?,
  *                          code?, size?, sha256?, error? } ] }
+ *
+ * `concurrency` 是批内并发度（缺省 1 = 顺序执行，上限 8）。结果仍按请求下标回填。
+ * 缺省串行不是保守，是语义：同一批里常有顺序依赖（先评论再改状态那类），并行会打乱副作用
+ * 顺序。所以并发必须由调用方显式声明（见 tools/lib/rest.js 的同名参数）。
  *
  * `auth` 缺省 true → 带 `Authorization: Bearer <token>`；false → 不带该头。
  * `paginate` true → 跟随 `Link: rel="next"` 合并 JSON 数组（上限 maxPages，缺省 10）。
@@ -707,16 +711,39 @@ async function executeOne(req, token) {
 }
 
 /**
- * 一次批：把一批请求顺序执行完，返回结果数组。
+ * 一次批：把一批请求执行完，返回结果数组（顺序与请求一致）。
  * 一次性模式与常驻模式共用这一份，不写两套。
+ *
+ * 并发度由批次里的 `concurrency` 决定（缺省 1 = 顺序）。并发时结果仍按**请求下标**回填，
+ * 所以调用方拿到的位置与它写下的顺序一致——只有“到达服务端的先后”变了，而那得由调用方点名。
  */
 async function runBatch(input) {
   const token = typeof input.token === "string" ? input.token : "";
   const requests = Array.isArray(input.requests) ? input.requests : [];
-  const results = [];
-  for (const req of requests) {
-    results.push(await executeOne(req && typeof req === "object" ? req : {}, token));
+  const requested = Number(input.concurrency);
+  const limit = Number.isFinite(requested) && requested > 1 ? Math.min(Math.floor(requested), 8) : 1;
+
+  const runOne = (req) => executeOne(req && typeof req === "object" ? req : {}, token);
+
+  if (limit === 1 || requests.length < 2) {
+    const results = [];
+    for (const req of requests) results.push(await runOne(req));
+    return { results };
   }
+
+  const results = new Array(requests.length);
+  let next = 0;
+  const lanes = Math.min(limit, requests.length);
+  await Promise.all(
+    Array.from({ length: lanes }, async () => {
+      for (;;) {
+        const at = next;
+        next += 1;
+        if (at >= requests.length) return;
+        results[at] = await runOne(requests[at]);
+      }
+    }),
+  );
   return { results };
 }
 

@@ -62,6 +62,10 @@ GitHub 只在请求认证为 App 且不带自定义 author / committer / 签名�
 - 变更取自 index（传 `paths` 时先 `git add`，不传就用已暂存内容），上传 blob 后以 App 身份建
   tree / commit，不传 author / committer，GitHub 自动代签；内容一律经 git 读取，不直读文件
   系统（宿主权限模型只给 App 自己的目录读写权，用户仓库不一定在里面）；
+- **提交与移分支合成一笔**：实现上有两条路。常规走 GraphQL `createCommitOnBranch`（一次 mutation
+  完成建提交 + 移分支，`expectedHeadOid` 原子校验父提交）；文件模式不全是 100644（可执行位 /
+  符号链接）或内联内容超过 500KB 时回落 Git Data API（blob → tree → commit → 移 ref）。
+  快路径不只是快：它把「提交对象建了、分支没移」那个中间态从代码里消掉了。
 - 完成后本地分支快进（fetch + merge --ff-only）；`details.verified` 回报 GitHub 的验证结果。
 - **耗时与“到底提交了没有”**：一次 API 提交是好几跳请求，宿主对一次工具回调只给 30 秒，
   超过就回 timeout 而 App 这边还在跑。所以：纯 JSON 的请求走常驻 REST worker（省掉每跳一次
@@ -70,6 +74,10 @@ GitHub 只在请求认证为 App 且不带自定义 author / committer / 签名�
   分支移成功就删掉。下一次调用看到远端 tip 不在本地 HEAD 上时先拿它对账：
   tip 等于记录里的新提交 → 那一条其实落了（只丢了回执），本地快进后回 `outcome: "previous-commit-landed"`；
   tip 还是 parent → 什么都没提交。回执的 `details.timings` 给出分步耗时，超过 8 秒时正文里也写一行。
+- **收尾两步各有截止线**：本地快进（`git fetch` 走 remote helper，实测 5–7 秒）与读回验证都
+  不是「提交成没成」的判据，所以分别给 18s / 22s 的硬截止（从调用开始算）。到点先回执：
+  本地快进留到后台（分支已在远端，journal 还在，下一次提交会对账追平），验证则如实回
+  「状态读不回」。宿主那 30 秒里还要扣掉它自己的调度与 RPC，所以这两个数字比 30 小得不少。
 
 `amend` / `allowEmpty` 在 API 通道不支持。代签链路在 `lib/app-auth.js`（向签发服务换 installation
 token，进程内缓存）；签发服务在 `worker/src/index.mjs`。客户端不需要额外共享密钥。

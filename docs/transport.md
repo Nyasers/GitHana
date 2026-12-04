@@ -11,6 +11,13 @@ git remote helper**：git 把整条传输层交给 `git-remote-githana`（源码
 helper 自己解令牌、自己发 HTTPS。**git 全程不接触令牌**，也**不触达 git 的凭据子系统**——
 所以本机已有系统凭据时不会有另一份先应答，push 成功后也不会有任何 helper 的 `store` 被调用。
 
+- **取侧一次 fetch 的固定成本约 5–7 秒，不要再打它的主意**：实测同一个进程连发两次
+  `GET /Nyasers/<repo>.git/info/refs?service=git-upload-pack`：首次 7.0s（握手 + 请求），
+  复用连接 3.0s，闲置 6 秒后 5.7s。即握手占约 4 秒，而**即使连接是热的，一次请求也要 3 秒**
+  （body 只有 3.7KB，纯 RTT）。所以把 git 传输也接进常驻 REST worker（理论上能省那 4 秒握手）
+  不划算：那等于让 helper 把整个 pack 双向流转经 worker 的 IPC，push/clone 这种大流量的地方
+  会先撑不住，收益上限只有几秒。提交后的本地快进因此保持“走自己的 helper 进程 + 有截止线、
+  跑不完就留后台”。
 - **两个 scheme，两个包装脚本**：取侧（`ls-remote` / `clone` / `fetch` / `pull`）走 `githana::`
   （`url.githana::.insteadOf`），helper 报 `stateless-connect`；push 侧走 `githana-push::`
   （`url.githana-push::.pushInsteadOf`，另加一条 `url.githana-push::.insteadOf` 覆盖显式
@@ -88,8 +95,17 @@ GitHub 域的请求不经 gh CLI：由随包的 `bin/rest.worker.mjs` 在子进�
   这不是提前优化——一次 API 提交就是 ref → blob → tree → commit → 移 ref → 读回验证好几跳，
   而每跳新起一个进程就要重做一次 TCP + TLS 握手：本机实测冷启动 2.5–7.2 秒/跳，常驻后 1.1–1.3 秒/跳，
   五、六跳叠起来正好把宿主给一次工具回调的 30 秒撞穿。常驻进程惰性起、空闲 2 分钟收、崩溃即弃。
+  **复用的真实窗口只有一个调用内部的几秒**：底层 undici 的 keep-alive 约 4 秒，闲置超过它，下一批
+  就会重建连接并重新付握手（实测：同一进程连续请求，闲置 3 秒后首发 1.8s，闲置 5/10/20/40/80 秒后
+  首发 5.4 / 12.0 / 5.4 / 6.4 / 5.9 秒，而紧随其后的第二、三次又是 1.2–2.9 秒）。所以常驻进程的
+  价值在“一次调用里的多跳背套背”，而不是“跨工具调用变快”；空闲回收窗口取多少与收益无关，
+  只要不把进程永久扇着就行。
   带 `file` / `toFile` 的批仍按批 spawn（本地目录放行是 spawn 时按批定的，进程起来后不再变）；
   那类批是发布资产上传/下载这种低频动作，不是一次调用里的多跳链。
+- **批内并发要调用方点名**：一批请求在 worker 里默认**顺序**执行，因为同批里常有顺序依赖
+  （先评论再改状态那类组合），并行会打乱副作用顺序。需要并发时由调用方显式给
+  `callRest(requests, { concurrency })`（上限 8）；典型用法是把「读 ref + 上传 N 个互不相干的
+  blob」并成一批并发上：十个文件的提交从十来秒降到三四个。
 - **令牌边界**：REST 侧只在 App 进程内存与 worker 之间流转（经 stdin 传，不进宿主 IPC）。
   git 侧走上面那条 helper 路径。两条都不落磁盘明文、不进宿主设置表。
   OAuth 的两个端点在 `github.com` 且不校验 Authorization，给它固定占位值即可（真令牌不出这道门）。
