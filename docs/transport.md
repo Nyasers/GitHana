@@ -11,6 +11,13 @@ git remote helper**：git 把整条传输层交给 `git-remote-githana`（源码
 helper 自己解令牌、自己发 HTTPS。**git 全程不接触令牌**，也**不触达 git 的凭据子系统**——
 所以本机已有系统凭据时不会有另一份先应答，push 成功后也不会有任何 helper 的 `store` 被调用。
 
+- **取侧一次 fetch 的固定成本约 5–7 秒，不要再打它的主意**：实测同一个进程连发两次
+  `GET /Nyasers/<repo>.git/info/refs?service=git-upload-pack`：首次 7.0s（握手 + 请求），
+  复用连接 3.0s，闲置 6 秒后 5.7s。即握手占约 4 秒，而**即使连接是热的，一次请求也要 3 秒**
+  （body 只有 3.7KB，纯 RTT）。所以把 git 传输也接进常驻 REST worker（理论上能省那 4 秒握手）
+  不划算：那等于让 helper 把整个 pack 双向流转经 worker 的 IPC，push/clone 这种大流量的地方
+  会先撑不住，收益上限只有几秒。提交后的本地快进因此保持“走自己的 helper 进程 + 有截止线、
+  跑不完就留后台”。
 - **两个 scheme，两个包装脚本**：取侧（`ls-remote` / `clone` / `fetch` / `pull`）走 `githana::`
   （`url.githana::.insteadOf`），helper 报 `stateless-connect`；push 侧走 `githana-push::`
   （`url.githana-push::.pushInsteadOf`，另加一条 `url.githana-push::.insteadOf` 覆盖显式
