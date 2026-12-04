@@ -198,8 +198,22 @@ const CONNECT_ERROR_CODES = new Set([
   "EAI_AGAIN",
 ]);
 
+/**
+ * 握住阶段（含 TLS 握手）就断掉：请求**根本没发出去**，重试安全。
+ *
+ * 典型文本：“Client network socket disconnected before secure TLS connection was established”。
+ * 它在 undici 里没有专门的 code（只能靠文本认），但它与 UND_ERR_SOCKET 的语义相反：后者是
+ * 请求已经发出后的连接中断（重试 POST 会双写），前者是握手阶段就没了。
+ */
+function isHandshakeReset(e) {
+  const cause = e && e.cause ? e.cause : null;
+  const text = String((cause && cause.message) || (e && e.message) || "");
+  return /before secure TLS connection was established/i.test(text);
+}
+
 /** 从 undici 错误里取出连接层错误码；不是连接层错误返回 null。 */
 function connectErrorCode(e) {
+  if (isHandshakeReset(e)) return "TLS_HANDSHAKE_RESET";
   const cause = e && e.cause ? e.cause : null;
   const code = (cause && cause.code) || (e && e.code) || "";
   return CONNECT_ERROR_CODES.has(String(code)) ? String(code) : null;

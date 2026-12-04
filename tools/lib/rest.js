@@ -257,6 +257,36 @@ function parseWorkerLine(text) {
   return { ok: true, results, message: null };
 }
 
+/**
+ * 回执里是否有「连接层失败」（没有 HTTP 状态）：有就说明这条 worker 的连接可能脏了。
+ *
+ * 为什么必须换掉：常驻进程会一直用同一个池。一旦池里是坏连接，**后续每一次调用都会继续失败**
+ * （实测连累四次），而 spawn-per-call 时下一条就自动新鲜了。不能把退步留在那里。
+ */
+function hasTransportFailure(res) {
+  return Boolean(res && Array.isArray(res.results) && res.results.some((r) => !r.ok && r.status === null));
+}
+
+/** 把一条 worker 标记为要换：手上还有请求就等它排空再换，不把它们当牺牲品。 */
+function recycleSticky(entry) {
+  if (entry.pending.length > 0) {
+    entry.recycleWhenIdle = true;
+    return;
+  }
+  if (sticky === entry) sticky = null;
+  if (entry.timer) clearTimeout(entry.timer);
+  try {
+    entry.child.kill();
+  } catch {
+    /* 已退出 */
+  }
+  try {
+    entry.untrack();
+  } catch {
+    /* 已注销 */
+  }
+}
+
 /** 把一个常驻 worker 判死：拒绝所有在途请求、清掉登记、杀掉进程。 */
 function failSticky(entry, message) {
   if (sticky === entry) sticky = null;
@@ -330,7 +360,13 @@ function ensureSticky() {
       if (!item) continue;
       entry.lastUsed = Date.now();
       if (item.timer) clearTimeout(item.timer);
-      item.resolve(parseWorkerLine(line));
+      const res = parseWorkerLine(line);
+      item.resolve(res);
+      // 连接层失败 → 这条 worker 的连接不可信，交回结果后换掉。
+      // 排空了才换：手上还排着的请求不该因为前一条的失败一起牺牲。
+      if (hasTransportFailure(res) || (entry.recycleWhenIdle && entry.pending.length === 0)) {
+        recycleSticky(entry);
+      }
     }
   });
   // stderr 只作诊断：留最后几行，出基础设施错误时拼进文案。
