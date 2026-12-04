@@ -28,12 +28,16 @@ import { getInstallationToken } from "../../../lib/app-auth.js";
 const MAX_FILE_BYTES = 40 * 1024 * 1024;
 
 /**
- * 收尾（本地快进 + 读回验证）的硬截止（毫秒，从本次调用开始算）。
+ * 收尾两个子任务的硬截止（毫秒，从本次调用开始算）。
  *
- * 宿主只给 30 秒，回执还要经一层 RPC：留 4 秒余量。过了这个点就不再等任何收尾——
- * 它们都不是“提交成没成”的判据，而回执能不能发回去才是。
+ * 宿主只给 30 秒，而且它自己的调度与 RPC 还要吃掉几秒（实测：App 这边算出的 26.0s 已经会
+ * 被宿主判超时）。所以“回执能不能发回去”优先于“收尾做没做完”：
+ *   - 本地快进允许后补（分支已经在远端了，journal 还在，下一次提交会对账并追平）；
+ *   - 读回验证只影响“Verified 这行字”，给略宽一点的截止。
+ * 两者都不涉“提交成没成”，所以到点就先回执，把未完成的那步在正文里说清楚。
  */
-const TAIL_DEADLINE_MS = 26_000;
+const SYNC_DEADLINE_MS = 18_000;
+const VERIFY_DEADLINE_MS = 22_000;
 
 /**
  * 建提交对象前的闸门（毫秒）：到这里已经花掉这么多，就不建了。
@@ -134,13 +138,33 @@ function parseNameStatus(raw) {
   return out;
 }
 
+/** 小并发池：按给定顺序回填结果（用于「开工多个互不依赖的子进程」）。 */
+async function mapPool(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      for (;;) {
+        const at = next;
+        next += 1;
+        if (at >= items.length) return;
+        out[at] = await fn(items[at], at);
+      }
+    }),
+  );
+  return out;
+}
+
 /**
- * 从 index 取文件内容与 mode。
+ * 从 index 批量取内容与 mode（一次 ls-files + 并发 cat-file）。
  *
  * 为什么不读文件系统：App 运行在宿主的权限模型下，只能读 App 自己的目录，用户仓库
  * 不一定在里面（实测读仓库文件会 EACCES）。git 子进程不受这个限制，所以内容一律从
  * index 取——调用前先 `git add` 过 paths，index 就是待提交的内容。
  * 符号链接在 index 里是 mode 120000，blob 内容就是链接目标，不会跟随到仓库外。
+ *
+ * 为什么一次拿全表：以前逐文件跑 `ls-files -s`，N 个文件就是 2N 个 git 子进程（Windows 上
+ * 每个几十到上百毫秒）。八个文件光这一步就要三四秒，而这整条链只有 30 秒。
  */
 /** pathspec 按字面量解释（相对 cwd）：用户传进来的路径与 git add 用这个。 */
 function literalPath(p) {
@@ -152,24 +176,33 @@ function rootPath(p) {
   return ":(top,literal)" + p;
 }
 
-export async function readStagedFile(cwd, rel, dataDir) {
-  const ls = await runCli("git", ["ls-files", "-s", "-z", "--", rootPath(rel)], { cwd });
-  if (!ls.ok) throw new Error("reading the index failed for " + rel + ": " + (ls.message || ""));
-  const first = String(ls.stdout || "").split("\0").find((x) => x);
-  if (!first) return null;
-  const tab = first.indexOf("\t");
-  const head = tab >= 0 ? first.slice(0, tab) : first;
-  const [mode, sha] = head.split(" ");
-  if (!mode || !sha) return null;
-  if (mode === "160000") {
-    throw new Error(
-      "cannot upload " + rel + " through the API: submodule/gitlink changes are not supported by an API commit.",
-    );
+/**
+ * 一次读出多个路径在 index 里的 { mode, sha }。
+ * `git ls-files -s -z` 每条是 `<mode> <sha> <stage>\t<path>\0`（路径相对仓库根）。
+ * @returns {Promise<Map<string, { mode: string, sha: string }>>}
+ */
+async function readIndexEntries(cwd, rels) {
+  const out = new Map();
+  if (rels.length === 0) return out;
+  const ls = await runCli("git", ["ls-files", "-s", "-z", "--", ...rels.map(rootPath)], { cwd });
+  if (!ls.ok) throw new Error("reading the index failed: " + (ls.message || ""));
+  for (const rec of String(ls.stdout || "").split("\0")) {
+    if (!rec) continue;
+    const tab = rec.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, sha] = rec.slice(0, tab).split(" ");
+    const rel = rec.slice(tab + 1);
+    if (!mode || !sha || !rel) continue;
+    out.set(rel, { mode, sha });
   }
-  if (/^0+$/.test(sha)) return null; // intent-to-add：内容还没进 index
+  return out;
+}
 
-  // 内容先落临时文件：blob 可能远超捕获上限，直接读进内存既不安全也读不全。
-  // 用已有的 .runtime-tmp（与 gpg shim、remote helper 同一落点），不另开目录。
+/**
+ * 读一个 blob 的字节（先落临时文件：blob 可能远超捕获上限，直接读进内存既不安全也可能读不全）。
+ * 用已有的 .runtime-tmp（与 gpg shim、remote helper 同一落点），不另开目录。
+ */
+async function readBlobBytes(cwd, sha, dataDir, rel) {
   const tmpDir = path.join(dataDir || cwd, ".runtime-tmp");
   fs.mkdirSync(tmpDir, { recursive: true });
   const tmpFile = path.join(tmpDir, "blob-" + Date.now() + "-" + Math.random().toString(16).slice(2) + ".bin");
@@ -185,7 +218,7 @@ export async function readStagedFile(cwd, rel, dataDir) {
         "file too large for an API commit: " + rel + " (" + blob.bytes + " bytes; limit " + MAX_FILE_BYTES + ").",
       );
     }
-    return { content: fs.readFileSync(tmpFile), mode };
+    return fs.readFileSync(tmpFile);
   } finally {
     try {
       fs.unlinkSync(tmpFile);
@@ -193,6 +226,20 @@ export async function readStagedFile(cwd, rel, dataDir) {
       /* 已经不在了 */
     }
   }
+}
+
+/** 单文件入口（保留：外部探针与单文件场景直接用它）。读不到返回 null。 */
+export async function readStagedFile(cwd, rel, dataDir) {
+  const entries = await readIndexEntries(cwd, [rel]);
+  const entry = entries.get(rel);
+  if (!entry) return null;
+  if (entry.mode === "160000") {
+    throw new Error(
+      "cannot upload " + rel + " through the API: submodule/gitlink changes are not supported by an API commit.",
+    );
+  }
+  if (/^0+$/.test(entry.sha)) return null; // intent-to-add：内容还没进 index
+  return { content: await readBlobBytes(cwd, entry.sha, dataDir, rel), mode: entry.mode };
 }
 
 /** 变更集：paths 给定则按工作区相对 HEAD，否则按 index（已暂存）。 */
@@ -480,7 +527,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
   /** 慢提交的耗时只在这里留一份：宿主超时时回执根本到不了调用方，日志是唯一的现场。 */
   const note = (line) => {
     try {
-      if (typeof log === "function") log("info", line);
+      if (typeof log === "function") log(line);
     } catch {
       /* 日志失败无所谓 */
     }
@@ -545,28 +592,40 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
   }
 
   // staged 模式要求 index 与工作树一致：本模块读的是工作区内容，部分暂存会让提交内容和 index 不同。
+  // 一次 `git diff --name-only` 拿全部（以前逐文件跑，N 个文件就是 N 个 git 子进程）。
   if (paths.length === 0) {
-    for (const c of changes) {
-      if (c.status === "D") continue;
-      const dirty = await runCli("git", ["diff", "--name-only", "-z", "--", rootPath(c.path)], { cwd });
-      if (dirty.ok && String(dirty.stdout || "").trim() !== "") {
+    const files = changes.filter((c) => c.status !== "D").map((c) => c.path);
+    if (files.length > 0) {
+      const dirty = await runCli("git", ["diff", "--name-only", "-z", "--", ...files.map(rootPath)], { cwd });
+      const first = dirty.ok ? String(dirty.stdout || "").split("\0").find((x) => x) : "";
+      if (first) {
         throw new Error(
-          "the staged content of " + c.path + " differs from the working tree. " +
+          "the staged content of " + first + " differs from the working tree. " +
             "Run git add on it (or commit locally) so the API commit can take the exact content you reviewed.",
         );
       }
     }
   }
 
-  // 读 index 里的内容（删除项不需要内容）
+  // 读 index 里的内容（删除项不需要内容）：一次拿全表的 mode/sha，再并发读 blob。
+  // 每个 blob 都要开一个 git 子进程（Windows 上几十到上百毫秒），串行读十个文件就是两三秒；
+  // 它们互不依赖，并发开就行。
   const uploadable = [];
-  for (const c of changes) {
-    if (c.status === "D") continue;
-    const file = await readStagedFile(cwd, c.path, dataDir);
-    if (!file) {
-      throw new Error("cannot read " + c.path + " from the index (deleted after the change set was computed?).");
-    }
-    uploadable.push({ path: c.path, ...file });
+  {
+    const contentPaths = changes.filter((c) => c.status !== "D").map((c) => c.path);
+    const entries = await readIndexEntries(cwd, contentPaths);
+    const files = await mapPool(contentPaths, 6, async (rel) => {
+      const entry = entries.get(rel);
+      if (!entry) throw new Error("cannot read " + rel + " from the index (deleted after the change set was computed?).");
+      if (entry.mode === "160000") {
+        throw new Error(
+          "cannot upload " + rel + " through the API: submodule/gitlink changes are not supported by an API commit.",
+        );
+      }
+      if (/^0+$/.test(entry.sha)) throw new Error("cannot read " + rel + " from the index (intent-to-add only).");
+      return { path: rel, mode: entry.mode, content: await readBlobBytes(cwd, entry.sha, dataDir, rel) };
+    });
+    uploadable.push(...files);
   }
 
   // 1) 一批发出去：远端 tip + 全部 blob。
@@ -586,8 +645,16 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
       json: { content: f.content.toString("base64"), encoding: "base64" },
     });
   });
-  const batchReply = await callRest(batch, { token });
+  // 并发 4：这一批里 ref 读与各 blob 上传互不依赖（blob 只认内容）。
+  // 串行的话 N 个文件就是 N 次往返，十个文件光上传就十几秒——而整条链只有 30 秒窗口。
+  timer.mark("prep", Date.now() - tToken);
+  const prepMs = timer.timings.prep;
+  const batchReply = await callRest(batch, { token, concurrency: 4 });
   timer.mark("remoteRefAndBlobs", Date.now() - tRemote);
+  note(
+    "API commit " + repoLabel + "@" + targetBranch + ": ref+blobs " + (Date.now() - tRemote) + "ms for " + uploadable.length + " blob(s)",
+  );
+  note("API commit " + repoLabel + "@" + targetBranch + ": local prep " + prepMs + "ms");
   if (!batchReply.ok) throw new Error("reading the remote branch and uploading blobs failed: " + (batchReply.message || ""));
   const byId = new Map();
   for (const r of batchReply.results) byId.set(String(r.id), r);
@@ -677,6 +744,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
     { token },
   );
   timer.mark("tree", Date.now() - tTree);
+  note("API commit " + repoLabel + "@" + targetBranch + ": tree " + (Date.now() - tTree) + "ms");
   const tree = firstResult(treeReply, "creating the tree");
   const treeSha = tree.json && tree.json.sha ? String(tree.json.sha) : "";
   if (!treeSha) throw new Error("GitHub did not return a tree sha.");
@@ -703,6 +771,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
     { token },
   );
   timer.mark("commitObject", Date.now() - tCommit);
+  note("API commit " + repoLabel + "@" + targetBranch + ": commit object " + (Date.now() - tCommit) + "ms");
   const commit = firstResult(commitReply, "creating the commit");
   const newSha = commit.json && commit.json.sha ? String(commit.json.sha) : "";
   if (!newSha) throw new Error("GitHub did not return the new commit sha.");
@@ -729,6 +798,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
     { token },
   );
   timer.mark("refUpdate", Date.now() - tRefUpdate);
+  note("API commit " + repoLabel + "@" + targetBranch + ": branch moved " + (Date.now() - tRefUpdate) + "ms");
   try {
     firstResult(updateReply, "updating the remote branch");
   } catch (e) {
@@ -779,20 +849,22 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
     }
     return null;
   })();
-  // 宿主只给一次工具回调 30 秒。本地快进要走远程 helper（一个 node 进程 + 一次 TLS），
-  // 实测 6-7 秒，慢网络下更久——而它是**可以后补**的一步：分支已经在远端了。
-  // 读回验证同理（只影响“有没有 Verified 这一行字”）。所以两者共享一个到 TAIL_DEADLINE 的预算，
-  // 到点就先回执，说清楚哪些还没做完。
-  const tailBudgetMs = Math.max(0, TAIL_DEADLINE_MS - timer.total());
-  const bounded = (p) =>
+  // 宿主只给一次工具回调 30 秒，它自己的调度与 RPC 还要再吃几秒。本地快进要走远程 helper
+  // （一个 node 进程 + 一次 TLS），实测 5–7 秒；而它是**可以后补**的一步：分支已经在远端了，
+  // journal 还在，下一次提交会自己对账追平。读回验证同理（只影响“Verified”那一行）。
+  // 所以两者各自一条截止线，到点先回执，正文里说清楚哪些还没做完。
+  const bounded = (p, deadline) =>
     Promise.race([
       p,
       new Promise((resolve) => {
-        const t = setTimeout(() => resolve(null), tailBudgetMs);
+        const t = setTimeout(() => resolve(null), Math.max(0, deadline - timer.total()));
         t.unref?.();
       }),
     ]);
-  const [sync, verified] = await Promise.all([bounded(syncPromise), bounded(verifyPromise)]);
+  const [sync, verified] = await Promise.all([
+    bounded(syncPromise, SYNC_DEADLINE_MS),
+    bounded(verifyPromise, VERIFY_DEADLINE_MS),
+  ]);
   timer.mark("tail", Date.now() - tTail);
   if (sync) for (const [k, v] of Object.entries(sync.timings || {})) timer.mark(k, v);
   note("API commit " + newSha.slice(0, 7) + " on " + repoLabel + "@" + targetBranch + ": " + timingLine(timer.timings, timer.total()));

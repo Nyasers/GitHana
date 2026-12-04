@@ -70,6 +70,10 @@ GitHub 只在请求认证为 App 且不带自定义 author / committer / 签名�
   分支移成功就删掉。下一次调用看到远端 tip 不在本地 HEAD 上时先拿它对账：
   tip 等于记录里的新提交 → 那一条其实落了（只丢了回执），本地快进后回 `outcome: "previous-commit-landed"`；
   tip 还是 parent → 什么都没提交。回执的 `details.timings` 给出分步耗时，超过 8 秒时正文里也写一行。
+- **收尾两步各有截止线**：本地快进（`git fetch` 走 remote helper，实测 5–7 秒）与读回验证都
+  不是「提交成没成」的判据，所以分别给 18s / 22s 的硬截止（从调用开始算）。到点先回执：
+  本地快进留到后台（分支已在远端，journal 还在，下一次提交会对账追平），验证则如实回
+  「状态读不回」。宿主那 30 秒里还要扣掉它自己的调度与 RPC，所以这两个数字比 30 小得不少。
 
 `amend` / `allowEmpty` 在 API 通道不支持。代签链路在 `lib/app-auth.js`（向签发服务换 installation
 token，进程内缓存）；签发服务在 `worker/src/index.mjs`。客户端不需要额外共享密钥。

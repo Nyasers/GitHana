@@ -51,6 +51,16 @@
  * 令牌不经这条路径：worker 的 stdin 里有 token，而 argv 里只有本地目录（可能出现在进程列表里，
  * 但那不是秘密——它是调用方自己给的文件路径）。
  *
+ * ## 批内默认串行，只有调用方点名才并发
+ *
+ * 一批请求在 worker 里是顺序执行的。默认不并发不是懒：同一批里常有顺序依赖（先评论再改状态
+ * 那类组合），并行会让它们同时抵达，副作用顺序就不再是调用方写下的那个。所以并发是
+ * **调用方的显式声明**：`callRest(requests, { concurrency: 4 })`，只给确实互不依赖的批
+ * （典型是「读 ref + 上传 N 个互不相干的 blob」）。不给就是 1，行为与以前一致。
+ *
+ * 为什么要这个旋钮：批内串行意味着 N 个文件就是 N 次串行往返（本机 1.1–1.3 秒/跳），
+ * 十个文件的提交光上传 blob 就要十来秒。给 4 并发之后，十个文件约 3 轮就能传完。
+ *
  * ## 常驻 worker（纯 JSON 批）与按批 spawn（带文件批）
  *
  * worker 是无状态 HTTP 执行体，但它守着一条到 GitHub 的 TLS 连接。一次工具调用往往含好几跳
@@ -103,6 +113,18 @@ function normalizeTimeoutSec(timeoutSec) {
   const n = Number(timeoutSec);
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_REST_TIMEOUT_SEC;
   return Math.max(1, Math.floor(n));
+}
+
+/**
+ * 批内并发度：缺省 1（顺序执行），上限 8。
+ *
+ * 串行是默认值，因为同一批里常有顺序依赖（见文件头注）；并发必须由调用方点名。
+ * 上限 8 是防打爆 GitHub 的二级限流：再多也就多几个并发连接，收益反而变小。
+ */
+function normalizeConcurrency(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 1) return 1;
+  return Math.min(Math.floor(n), 8);
 }
 
 /** 单条结果的缺省形状（worker 的字段缺失时补空）。 */
@@ -386,9 +408,11 @@ async function callRestSticky(payload, sec) {
  *   `file` 是**二进制请求体**（本地绝对路径，worker 流式读它、原样发出去，带显式
  *   Content-Length）；`toFile` 是**二进制响应体**（本地绝对路径，worker 流式写它，不按 UTF-8
  *   解码）。两者与 json / form / body 互斥，且会触发对相应目录的 spawn 放行（见 collectFsGrants）。
- * @param {{ token?: string, timeoutSec?: number }} [options]
+ * @param {{ token?: string, timeoutSec?: number, concurrency?: number }} [options]
  *   token 缺省取进程内缓存（钥匙环信封解密结果）；显式传 "" 表示不带凭据（OAuth 端点的占位值
  *   由调用方传固定常量，不走这里）。
+ *   `concurrency` 是**批内**并发度（缺省 1 = 顺序执行，最多 8）。只给确实互不依赖的批用：
+ *   同一批里若有「先做 A 再做 B」的顺序依赖，并行会打乱副作用顺序（见文件头注）。
  * @returns {Promise<{ ok: boolean, results: Array<object>, message: string|null }>}
  *   ok=false 时 message 是可读的基础设施错误（worker 缺失/启动失败/超时/输出非法）；
  *   单条请求的失败体现在 results[i].ok / .status / .error，不影响 ok。
@@ -430,13 +454,13 @@ export async function callRest(requests, opts = {}) {
   return { ok: first.ok && retry.ok !== false, results: merged, message: first.message || retry.message || null };
 }
 
-async function callRestOnce(requests, { token, timeoutSec } = {}) {
+async function callRestOnce(requests, { token, timeoutSec, concurrency } = {}) {
   const list = Array.isArray(requests) ? requests : [];
   if (list.length === 0) return { ok: true, results: [], message: null };
 
   const effToken = token === undefined ? String(getToolSecretToken() || "") : String(token || "");
   const sec = normalizeTimeoutSec(timeoutSec);
-  const payload = JSON.stringify({ token: effToken, requests: list });
+  const payload = JSON.stringify({ token: effToken, requests: list, concurrency: normalizeConcurrency(concurrency) });
 
   // 纯 JSON 的批走常驻 worker（省掉每跳一次 TLS 握手，见文件头注）；
   // 带 file / toFile 的批必须按批 spawn（放行集在 spawn 时定下）。

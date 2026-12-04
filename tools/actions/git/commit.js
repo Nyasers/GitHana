@@ -328,7 +328,10 @@ export async function run(input, ctx, { label }) {
         repo: input?.repo,
         branch: input?.branch,
         dataDir: getToolDataDir(),
-        log: ctx && typeof ctx.logger === "function" ? ctx.logger.info?.bind(ctx.logger) : null,
+        log:
+          ctx && ctx.logger && typeof ctx.logger.info === "function"
+            ? ctx.logger.info.bind(ctx.logger)
+            : null,
       });
     } catch (e) {
       return label + " API commit failed: " + String((e && e.message) || e);
