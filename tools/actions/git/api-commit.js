@@ -325,7 +325,7 @@ function timingLine(timings, total) {
 const JOURNAL_DIR = "commit-journal";
 
 /** 一条日志的文件路径（repo+branch 的稳定指纹）；dataDir 不可用时返回 null（不落盘）。 */
-function journalFile(dataDir, repoLabel, branch) {
+export function journalFile(dataDir, repoLabel, branch) {
   if (!dataDir) return null;
   const key = createHash("sha1").update(repoLabel + "@" + branch).digest("hex").slice(0, 16);
   return path.join(dataDir, JOURNAL_DIR, key + ".json");
@@ -374,7 +374,7 @@ function clearJournal(dataDir, repoLabel, branch) {
  *   landed=false → 分支 tip 还在 parent（提交对象可能建了，但分支没动）。
  *   landed=null  → 分支已被别的提交推动，对不上号。
  */
-async function reconcile(dataDir, { repoLabel, branch, parentSha, remoteSha, apiBase, token }) {
+export async function reconcile(dataDir, { repoLabel, branch, parentSha, remoteSha, apiBase, token }) {
   const journal = readJournal(dataDir, repoLabel, branch);
   if (!journal) {
     return {
@@ -550,9 +550,22 @@ const BLOB_TIMEOUT_FLOOR_MS = 15_000;
  */
 const GRAPHQL_MAX_BYTES = 500 * 1024;
 
-function blobTimeoutMs(bytes) {
+/** 单请求超时的体积换算。导出供自检脚本验证。 */
+export function blobTimeoutMs(bytes) {
   const mb = Math.ceil(Number(bytes || 0) / (1024 * 1024));
   return Math.max(BLOB_TIMEOUT_FLOOR_MS, mb * 3000);
+}
+
+/**
+ * 能不能走 GraphQL 快路径：内容能内联（体积上限），且文件模式能表达。
+ *
+ * `FileAddition` 只带 path + contents——没有 mode。只要有一个非 100644（可执行位 100755、
+ * 符号链接 120000），就不能走它：否则模式会被默默降成普通文件。导出供自检脚本验证。
+ */
+export function canUseGraphqlCommit(uploadable) {
+  const bytes = uploadable.reduce((n, f) => n + f.content.length, 0);
+  if (!uploadable.every((f) => f.mode === "100644")) return false;
+  return bytes === 0 || bytes <= GRAPHQL_MAX_BYTES;
 }
 
 /**
@@ -695,9 +708,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
   // 三个前提：内容能内联（体积上限）、文件模式能表达（FileAddition 只带 path + contents）、
   // 以及提交与分支更新不必分两步（GitHub 的 expectedHeadOid 会原子地校验父提交）。
   // 不满足就回落到 Git Data API：那条路能带 mode（可执行位 / 符号链接），但要多四跳。
-  const contentBytes = uploadable.reduce((n, f) => n + f.content.length, 0);
-  const graphqlEligible =
-    uploadable.every((f) => f.mode === "100644") && (contentBytes === 0 || contentBytes <= GRAPHQL_MAX_BYTES);
+  const graphqlEligible = canUseGraphqlCommit(uploadable);
   if (graphqlEligible) {
     return await finish(await commitViaGraphql());
   }
