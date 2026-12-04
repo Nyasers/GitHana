@@ -156,6 +156,13 @@ through the Git Data API instead:
   credit set;
 - after the commit, the local branch is fast-forwarded (fetch + `merge --ff-only`).
 
+**If the call times out.** The host gives a single tool callback 30 seconds; past that the call
+returns a timeout while this App keeps running. The next `commit` call on the same branch therefore
+reconciles first: if the branch tip turns out to be the commit from that attempt, the response says
+`outcome: "previous-commit-landed"` (nothing new was created, only the receipt was lost) and the
+local branch is fast-forwarded. Only `nothing to commit` / a tip that is still the parent means
+nothing was committed, and a retry is safe. `details.timings` reports where the seconds went.
+
 `amend` and `allowEmpty` are not supported on the App bot channel. The response reports whether
 GitHub marked the commit Verified (`details.verified`).
 

@@ -328,6 +328,7 @@ export async function run(input, ctx, { label }) {
         repo: input?.repo,
         branch: input?.branch,
         dataDir: getToolDataDir(),
+        log: ctx && typeof ctx.logger === "function" ? ctx.logger.info?.bind(ctx.logger) : null,
       });
     } catch (e) {
       return label + " API commit failed: " + String((e && e.message) || e);
@@ -337,14 +338,51 @@ export async function run(input, ctx, { label }) {
     const authorLabel = botIdentity
       ? botIdentity.login + " (GitHana App bot, signed by GitHub)"
       : AUTHOR_LABEL_API;
-    const out = [
-      "commit created (API, " + authorLabel + "): " + (result.hash ? result.hash.slice(0, 7) : "?") + (subject ? "  " + subject : ""),
+    const branchLine =
       "branch: " + result.branch + " @ " + result.owner + "/" + result.repo +
-        (result.synced
-        ? " (local branch fast-forwarded)"
+      (result.synced
+        ? " (local branch fast-forwarded" + (result.syncNote ? "; " + result.syncNote : "") + ")"
         : " (local branch NOT synced: " +
           (result.syncNote || "run git fetch and git merge --ff-only manually") +
-          ")"),
+          ")");
+
+    // 上一次的提交已经落了，本地才落后：这不是新提交，也不该被当成失败重做。
+    // 宿主的 30 秒窗口到了之后 App 还在跑，所以“回执丢了”这件事只能在下一轮对账出来。
+    if (result.outcome === "previous-commit-landed") {
+      const out = [
+        "no new commit was made: the branch tip is already the commit from an earlier attempt (" +
+          (result.hash ? result.hash.slice(0, 7) : "?") + "), so that commit did land and only its receipt was lost.",
+        branchLine,
+        result.reconcileNote || "",
+        "nothing was duplicated; re-run the commit only if you still need this change.",
+      ].filter(Boolean);
+      if (result.timings && result.elapsedMs >= 8000) out.push(result.timingLine);
+      return {
+        content: [{ type: "text", text: out.join("\n") }],
+        details: {
+          ok: true,
+          action: "commit",
+          via: "api",
+          outcome: "previous-commit-landed",
+          cwd,
+          hash: result.hash,
+          shortHash: result.hash ? result.hash.slice(0, 7) : "",
+          subject,
+          fileCount: 0,
+          files: [],
+          author: "githana-bot",
+          authorIdentity: botIdentity,
+          branch: result.branch,
+          repo: result.owner + "/" + result.repo,
+          synced: result.synced,
+          timings: result.timings,
+        },
+      };
+    }
+
+    const out = [
+      "commit created (API, " + authorLabel + "): " + (result.hash ? result.hash.slice(0, 7) : "?") + (subject ? "  " + subject : ""),
+      branchLine,
       "files: " + result.files.length + (result.files.length ? "\n  " + result.files.map((f) => "· " + f).join("\n  ") : ""),
       assembled.note,
       result.verified === true
@@ -353,6 +391,9 @@ export async function run(input, ctx, { label }) {
           ? "signature: GitHub reports NOT verified (check that the App installation has Contents: write and that no custom author was sent)"
           : "signature: verification status could not be read back; check the commit on GitHub",
     ];
+    // 宿主对一次回调只给 30 秒：慢到看得出来的那几次，把分步耗时直接写进回执，
+    // 否则下次再把“抱死”归因为网络只能靠猜。
+    if (result.timings && result.elapsedMs >= 8000) out.push(result.timingLine);
     if (assembled.replaced && assembled.replaced.length) {
       out.push("warning: these Co-authored-by line(s) in your message were discarded and replaced by the coAuthor selection above:");
       out.push(...assembled.replaced.map((l) => "  · " + l));
@@ -363,6 +404,7 @@ export async function run(input, ctx, { label }) {
         ok: true,
         action: "commit",
         via: "api",
+        outcome: result.outcome || "committed",
         cwd,
         hash: result.hash,
         shortHash: result.hash ? result.hash.slice(0, 7) : "",
@@ -380,6 +422,7 @@ export async function run(input, ctx, { label }) {
         branch: result.branch,
         repo: result.owner + "/" + result.repo,
         synced: result.synced,
+        timings: result.timings,
       },
     };
   }

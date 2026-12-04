@@ -51,11 +51,16 @@
  * 令牌不经这条路径：worker 的 stdin 里有 token，而 argv 里只有本地目录（可能出现在进程列表里，
  * 但那不是秘密——它是调用方自己给的文件路径）。
  *
- * ## 为什么每次调用 spawn 一次
+ * ## 常驻 worker（纯 JSON 批）与按批 spawn（带文件批）
  *
- * worker 是无状态 HTTP 执行体：一次工具调用的全部请求打包成数组交给它，它顺序执行、
- * 返回结果数组。长驻进程要背生命周期收尾（App 卸载/重载/崩溃重启），而它没有需要保留的
- * 状态，收益抵不上那份复杂度（gpg-agent 的收尾麻烦是现成的教训）。
+ * worker 是无状态 HTTP 执行体，但它守着一条到 GitHub 的 TLS 连接。一次工具调用往往含好几跳
+ * 请求（API 提交：ref → blob → tree → commit → 移 ref → 读回验证），而每跳一次 spawn 就重做
+ * 一次握手：本机实测冷启动 2.5–7.2 秒/跳，常驻后同一主机 1.1–1.3 秒/跳。这些跳叠起来正好
+ * 把宿主给一次工具回调的 30 秒撞穿，所以**纯 JSON 的批走一个常驻进程**（惰性起、空闲 2 分钟收、
+ * 崩溃即弃）。
+ *
+ * 带 `file` / `toFile` 的批仍按批 spawn：本地目录放行是 spawn 时按批算的，进程起来后不再变。
+ * 这类批是发布资产上传/下载这种低频动作，不是一次调用里的多跳链，多一次握手可以接受。
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -150,6 +155,228 @@ function collectFsGrants(list) {
 }
 
 /**
+ * 常驻 worker：只跑纯 JSON 请求的批（没有 file / toFile）。
+ *
+ * 为什么要有它：一次 API 提交是「ref → blob → tree → commit → 移 ref → 读回验证」好几跳，
+ * 而每跳都是一次 callRest。若每次都新起一个进程，每跳就要重做一次 TCP + TLS 握手（本机实测
+ * 冷启动 2.5–7.2 秒，常驻后同一主机 1.1–1.3 秒）；五、六跳叠起来就是 30 秒上下，正好把宿主
+ * 给一次工具回调的窗口撞穿。常驻进程让这些请求共用一条连接，跳数不再是时间的主导项。
+ *
+ * 为什么不是所有请求都走它：二进制通道（file / toFile）的本地目录放行是**spawn 时**按批算的
+ * （见 collectFsGrants），而一个进程的放行集在启动后不再变。那类批仍按批 spawn 一次，
+ * 代价可以接受：它们是发布资产上传/下载这种低频动作，不是一次工具调用里的多跳链。
+ *
+ * 生命周期：惰性起、空闲 2 分钟收、崩溃即弃（下一次调用重新起）。所有子进程都登记在 exec.js
+ * 的子进程表里，App 卸载/重载时随其它子进程一起收掉。
+ */
+const STICKY_IDLE_MS = 120_000;
+let sticky = null;
+
+/** 一批请求里是否点名了本地文件（有就得按批 spawn，不能进常驻进程）。 */
+function needsFsGrants(list) {
+  return list.some(
+    (req) => req && typeof req === "object" && (
+      (typeof req.file === "string" && req.file !== "") ||
+      (typeof req.toFile === "string" && req.toFile !== "")
+    ),
+  );
+}
+
+/** spawn 的 node 旗标（放行项）。`--serve` 不在这里：它必须在脚本路径之后，否则 node 把它当自己的选项。 */
+function workerArgs({ grants }) {
+  const args = [];
+  // `--allow-net` 是本模块存在的理由（见文件头注）：不补它，worker 里的 fetch 会被
+  // Node 权限模型拒在 DNS 那一步。但它只在权限模型下合法，所以按 process.permission 判。
+  if (process.permission) {
+    args.push("--allow-net");
+    // 二进制通道的读写放行：按本批请求点名的路径补对应目录（见 collectFsGrants 与文件头注）。
+    // 与 --allow-net 同门槛——这三个都是权限模型下的放行项，无权限模型时给了会启动失败。
+    const read = grants ? grants.read : [];
+    const write = grants ? grants.write : [];
+    for (const dir of read) args.push("--allow-fs-read=" + dir);
+    for (const dir of write) args.push("--allow-fs-write=" + dir);
+  }
+  return args;
+}
+
+/** 起一个 worker 进程（调用方负责登记子进程表与接流）。 */
+function spawnWorker({ serve, grants, worker }) {
+  // `--serve` 放在脚本路径**之后**：放在前面 node 会把它当成自己的选项（实测 `bad option: --serve`）。
+  const args = workerArgs({ grants });
+  args.push(worker);
+  if (serve) args.push("--serve");
+  return spawn(process.execPath, args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    // NODE_NO_WARNINGS：抑制子进程的 PERM0002 / ExperimentalWarning 噪声
+    // （worker 的 stdout 只走协议，stderr 只作诊断，噪声不参与解析，但没必要留）。
+    env: { ...process.env, NODE_NO_WARNINGS: "1" },
+  });
+}
+
+/**
+ * 把一条 worker 回执行归一成 callRest 的形状。
+ * 行不是 JSON 或带 fatal 时返回 ok=false 的基础设施错误。
+ */
+function parseWorkerLine(text) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    /* 走下方非法输出分支 */
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, results: [], message: "REST worker output is not JSON: " + text.slice(0, 400) };
+  }
+  if (parsed.fatal) {
+    return { ok: false, results: [], message: "REST worker failed: " + String(parsed.fatal) };
+  }
+  const results = Array.isArray(parsed.results) ? parsed.results.map(normalizeResult) : [];
+  return { ok: true, results, message: null };
+}
+
+/** 把一个常驻 worker 判死：拒绝所有在途请求、清掉登记、杀掉进程。 */
+function failSticky(entry, message) {
+  if (sticky === entry) sticky = null;
+  if (entry.timer) clearTimeout(entry.timer);
+  const waiting = entry.pending.splice(0, entry.pending.length);
+  for (const item of waiting) {
+    if (item.timer) clearTimeout(item.timer);
+    item.resolve({ ok: false, results: [], message });
+  }
+  try {
+    entry.child.kill();
+  } catch {
+    /* 已退出 */
+  }
+  try {
+    entry.untrack();
+  } catch {
+    /* 已注销 */
+  }
+}
+
+/** 空闲回收：每次都从“最后一次用完”重新计时，而不是从 spawn 起算（否则一次长活就永不回收）。 */
+function scheduleIdle(entry) {
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    if (sticky !== entry) return;
+    // 还有在途请求，或者刚用过：重新计时，别把正忙的 worker 拍死。
+    if (entry.pending.length > 0 || Date.now() - (entry.lastUsed || 0) < STICKY_IDLE_MS) {
+      scheduleIdle(entry);
+      return;
+    }
+    sticky = null;
+    try {
+      entry.child.kill();
+    } catch {
+      /* 已退出 */
+    }
+    try {
+      entry.untrack();
+    } catch {
+      /* 已注销 */
+    }
+  }, STICKY_IDLE_MS);
+  entry.timer.unref?.();
+}
+
+/** 惰性起常驻 worker（已在就复用）。起不来返回 null，调用方回可读错误。 */
+function ensureSticky() {
+  if (sticky) return sticky;
+  const worker = resolveRestWorker();
+  if (!worker) return null;
+  let child = null;
+  try {
+    child = spawnWorker({ serve: true, grants: null, worker });
+  } catch {
+    return null;
+  }
+  const entry = { child, pending: [], buf: "", timer: null, untrack: null, lastUsed: Date.now() };
+  sticky = entry;
+  entry.untrack = trackChildProcess(child);
+
+  child.stdout.on("data", (d) => {
+    entry.buf += d.toString("utf8");
+    for (;;) {
+      const nl = entry.buf.indexOf("\n");
+      if (nl < 0) break;
+      const line = entry.buf.slice(0, nl).trim();
+      entry.buf = entry.buf.slice(nl + 1);
+      if (!line) continue;
+      const item = entry.pending.shift();
+      if (!item) continue;
+      entry.lastUsed = Date.now();
+      if (item.timer) clearTimeout(item.timer);
+      item.resolve(parseWorkerLine(line));
+    }
+  });
+  // stderr 只作诊断：留最后几行，出基础设施错误时拼进文案。
+  child.stderr.on("data", (d) => {
+    entry.stderr = (entry.stderr || "") + d.toString("utf8");
+    if (entry.stderr.length > 64 * 1024) entry.stderr = entry.stderr.slice(-64 * 1024);
+  });
+  child.on("error", (e) => {
+    failSticky(entry, "failed to start the REST worker: " + String((e && e.message) || e));
+  });
+  child.on("close", () => {
+    if (sticky !== entry) return;
+    const diag = String(entry.stderr || "").trim().split("\n").slice(-3).join("\n");
+    failSticky(
+      entry,
+      "the REST worker exited before answering (exit " + String(child.exitCode) + ")" + (diag ? ":\n" + diag : "."),
+    );
+  });
+  // stdin 关掉时 worker 自己退；进程异常退出由 close 兜。
+  child.stdin.on("error", () => {
+    /* 进程已死：close 会统一收尾 */
+  });
+  // 空闲回收：不留一个永远挂着的子进程（它没有要保的状态，只是省握手）。
+  scheduleIdle(entry);
+  return entry;
+}
+
+/** 在常驻 worker 上跑一批请求（一条 NDJSON 一行回执，按发送顺序配对）。 */
+async function callRestSticky(payload, sec) {
+  const entry = ensureSticky();
+  if (!entry) {
+    return {
+      ok: false,
+      results: [],
+      message:
+        "REST worker could not be started (bin/rest.worker.mjs missing, or the spawn failed): the installation is incomplete or its layout is not what was expected — reinstall this App.",
+    };
+  }
+  return new Promise((resolve) => {
+    const item = { resolve, timer: null };
+    item.timer = setTimeout(() => {
+      const at = entry.pending.indexOf(item);
+      if (at >= 0) entry.pending.splice(at, 1);
+      // 卡住的 worker 不能再用：它可能正挂在那条请求上，后面排队的一起作废，下次调用重起。
+      failSticky(
+        entry,
+        "GitHub REST call timed out (" + sec + "s): aborted. If this is a legitimately long task, raise timeoutSec and retry.",
+      );
+      resolve({
+        ok: false,
+        results: [],
+        message: "GitHub REST call timed out (" + sec + "s): aborted. If this is a legitimately long task, raise timeoutSec and retry.",
+      });
+    }, sec * 1000);
+    item.timer.unref?.();
+    entry.lastUsed = Date.now();
+    entry.pending.push(item);
+    try {
+      entry.child.stdin.write(payload + "\n");
+    } catch (e) {
+      const message = "failed to send the request to the REST worker: " + String((e && e.message) || e);
+      failSticky(entry, message);
+      resolve({ ok: false, results: [], message });
+    }
+  });
+}
+
+/**
  * 执行一批 REST 请求。
  *
  * @param {Array<{ id?: string|number, method?: string, url: string, headers?: object,
@@ -207,6 +434,14 @@ async function callRestOnce(requests, { token, timeoutSec } = {}) {
   const list = Array.isArray(requests) ? requests : [];
   if (list.length === 0) return { ok: true, results: [], message: null };
 
+  const effToken = token === undefined ? String(getToolSecretToken() || "") : String(token || "");
+  const sec = normalizeTimeoutSec(timeoutSec);
+  const payload = JSON.stringify({ token: effToken, requests: list });
+
+  // 纯 JSON 的批走常驻 worker（省掉每跳一次 TLS 握手，见文件头注）；
+  // 带 file / toFile 的批必须按批 spawn（放行集在 spawn 时定下）。
+  if (!needsFsGrants(list)) return callRestSticky(payload, sec);
+
   const worker = resolveRestWorker();
   if (!worker) {
     return {
@@ -216,10 +451,6 @@ async function callRestOnce(requests, { token, timeoutSec } = {}) {
         "REST worker missing (bin/rest.worker.mjs not found): the installation is incomplete or its layout is not what was expected — reinstall this App.",
     };
   }
-
-  const effToken = token === undefined ? String(getToolSecretToken() || "") : String(token || "");
-  const sec = normalizeTimeoutSec(timeoutSec);
-  const payload = JSON.stringify({ token: effToken, requests: list });
 
   return new Promise((resolve) => {
     let child = null;
@@ -247,26 +478,8 @@ async function callRestOnce(requests, { token, timeoutSec } = {}) {
     }, sec * 1000);
     timer.unref?.();
 
-    // `--allow-net` 是本模块存在的理由（见文件头注）：不补它，worker 里的 fetch 会被
-    // Node 权限模型拒在 DNS 那一步。但它只在权限模型下合法，所以按 process.permission 判。
-    const args = [];
-    if (process.permission) args.push("--allow-net");
-    // 二进制通道的读写放行：按本批请求点名的路径补对应目录（见 collectFsGrants 与文件头注）。
-    // 与 --allow-net 同门槛——这三个都是权限模型下的放行项，无权限模型时给了会启动失败。
-    if (process.permission) {
-      const grants = collectFsGrants(list);
-      for (const dir of grants.read) args.push("--allow-fs-read=" + dir);
-      for (const dir of grants.write) args.push("--allow-fs-write=" + dir);
-    }
-    args.push(worker);
     try {
-      child = spawn(process.execPath, args, {
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        // NODE_NO_WARNINGS：抑制子进程的 PERM0002 / ExperimentalWarning 噪声
-        // （worker 的 stdout 只走协议，stderr 只作诊断，噪声不参与解析，但没必要留）。
-        env: { ...process.env, NODE_NO_WARNINGS: "1" },
-      });
+      child = spawnWorker({ serve: false, grants: collectFsGrants(list), worker });
     } catch (e) {
       finish({
         ok: false,
