@@ -374,7 +374,7 @@ function clearJournal(dataDir, repoLabel, branch) {
  *   landed=false → 分支 tip 还在 parent（提交对象可能建了，但分支没动）。
  *   landed=null  → 分支已被别的提交推动，对不上号。
  */
-async function reconcile(dataDir, { repoLabel, branch, parentSha, remoteSha }) {
+async function reconcile(dataDir, { repoLabel, branch, parentSha, remoteSha, apiBase, token }) {
   const journal = readJournal(dataDir, repoLabel, branch);
   if (!journal) {
     return {
@@ -401,6 +401,27 @@ async function reconcile(dataDir, { repoLabel, branch, parentSha, remoteSha }) {
         ", so that commit did land — only the receipt was lost.",
     };
   }
+  // GraphQL 快路径：建提交与移分支是**同一笔**，所以调用前还不知 oid。
+  // 这时只能从远端反推：把 tip 提交的父链读回来，看它是不是挂在我们的 parent 上。
+  if (!journal.newSha && remoteSha && journal.parentSha && remoteSha !== journal.parentSha) {
+    const parents = await readCommitParents(apiBase, remoteSha, token);
+    if (parents && parents.includes(journal.parentSha)) {
+      return {
+        landed: true,
+        hash: remoteSha,
+        note:
+          "the branch tip (" + String(remoteSha).slice(0, 7) + ") is a child of the commit this HEAD was on" +
+          (journal.subject ? " (\"" + journal.subject + "\")" : "") +
+          ", so that commit did land — only the receipt was lost.",
+      };
+    }
+    return {
+      landed: null,
+      hash: null,
+      note:
+        "the branch has moved to " + String(remoteSha).slice(0, 7) + " but it does not descend from this HEAD: the outcome cannot be decided from here.",
+    };
+  }
   if (journal.parentSha && remoteSha && journal.parentSha === remoteSha) {
     return {
       landed: false,
@@ -414,6 +435,15 @@ async function reconcile(dataDir, { repoLabel, branch, parentSha, remoteSha }) {
     hash: null,
     note: "the branch has moved to " + String(remoteSha || "?").slice(0, 7) + ", which is neither the parent nor the recorded commit: the outcome cannot be decided from here.",
   };
+}
+
+/** 读一个提交的父 sha 列表；读不到返回 null（对账用，不抛）。 */
+async function readCommitParents(apiBase, sha, token) {
+  if (!apiBase || !sha) return null;
+  const r = await callRest([{ method: "GET", url: apiBase + "/git/commits/" + encodeURIComponent(sha) }], { token });
+  const first = r.ok ? r.results[0] : null;
+  if (!first || !first.ok || !first.json || !Array.isArray(first.json.parents)) return null;
+  return first.json.parents.map((p) => String(p && p.sha ? p.sha : p));
 }
 
 /** 读远端分支 tip；读不到返回 { sha: null, error }（不抛，调用方拼文案）。 */
@@ -510,6 +540,15 @@ async function syncLocal(cwd, targetBranch, sameAsOrigin, repoLabel) {
  * 整条链拖过了窗口。给它一个比窗口短得多的上限，卡住时宁可早死也不把 30 秒耗光。
  */
 const BLOB_TIMEOUT_FLOOR_MS = 15_000;
+
+/**
+ * GraphQL 快路径允许的内联内容总量（字节）。
+ *
+ * `createCommitOnBranch` 把文件内容放在 mutation 里（base64），所以受 GraphQL 请求体大小限制。
+ * 超过这个体量就回落到 Git Data API（blob 单独上传，不受同一个上限约束）。
+ * 500KB 已经比绝大多数提交大得多，而它换来的是四个阶段合成一跳。
+ */
+const GRAPHQL_MAX_BYTES = 500 * 1024;
 
 function blobTimeoutMs(bytes) {
   const mb = Math.ceil(Number(bytes || 0) / (1024 * 1024));
@@ -649,6 +688,20 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
   timer.mark("token", tokenMs);
   const token = tokenInfo.token;
 
+  timer.mark("prep", Date.now() - tToken);
+  note("API commit " + repoLabel + "@" + targetBranch + ": local prep " + timer.timings.prep + "ms");
+
+  // —— 快路径：一次 GraphQL createCommitOnBranch，建提交与移分支在同一笔里 ——
+  // 三个前提：内容能内联（体积上限）、文件模式能表达（FileAddition 只带 path + contents）、
+  // 以及提交与分支更新不必分两步（GitHub 的 expectedHeadOid 会原子地校验父提交）。
+  // 不满足就回落到 Git Data API：那条路能带 mode（可执行位 / 符号链接），但要多四跳。
+  const contentBytes = uploadable.reduce((n, f) => n + f.content.length, 0);
+  const graphqlEligible =
+    uploadable.every((f) => f.mode === "100644") && (contentBytes === 0 || contentBytes <= GRAPHQL_MAX_BYTES);
+  if (graphqlEligible) {
+    return await finish(await commitViaGraphql());
+  }
+
   const tRemote = Date.now();
   const batch = [
     { id: "ref", method: "GET", url: apiBase + "/git/ref/heads/" + branchPath, timeoutMs: BLOB_TIMEOUT_FLOOR_MS },
@@ -664,14 +717,11 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
   });
   // 并发 4：这一批里 ref 读与各 blob 上传互不依赖（blob 只认内容）。
   // 串行的话 N 个文件就是 N 次往返，十个文件光上传就十几秒——而整条链只有 30 秒窗口。
-  timer.mark("prep", Date.now() - tToken);
-  const prepMs = timer.timings.prep;
   const batchReply = await callRest(batch, { token, concurrency: 4 });
   timer.mark("remoteRefAndBlobs", Date.now() - tRemote);
   note(
     "API commit " + repoLabel + "@" + targetBranch + ": ref+blobs " + (Date.now() - tRemote) + "ms for " + uploadable.length + " blob(s)",
   );
-  note("API commit " + repoLabel + "@" + targetBranch + ": local prep " + prepMs + "ms");
   if (!batchReply.ok) throw new Error("reading the remote branch and uploading blobs failed: " + (batchReply.message || ""));
   const byId = new Map();
   for (const r of batchReply.results) byId.set(String(r.id), r);
@@ -695,6 +745,8 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
       branch: targetBranch,
       parentSha: headSha,
       remoteSha,
+      apiBase,
+      token,
     });
     if (verdict.landed === true) {
       const sync = await syncLocal(cwd, targetBranch, sameAsOrigin, repoLabel);
@@ -822,7 +874,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
     // 失败分支里探一次：这次到底是「没提交」还是「提交了、分支没动」。
     const tip = await readRemoteTip(apiBase, branchPath, token);
     const verdict = tip.sha
-      ? await reconcile(dataDir, { repoLabel, branch: targetBranch, parentSha: headSha, remoteSha: tip.sha })
+      ? await reconcile(dataDir, { repoLabel, branch: targetBranch, parentSha: headSha, remoteSha: tip.sha, apiBase, token })
       : null;
     throw new Error(
       e.message +
@@ -831,9 +883,113 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
     );
   }
 
-  // 5) 收尾两件事互不依赖：本地快进与读回验证状态并发跑，省一跳的时间。
-  //    （验证按 oid 查，不要求提交已被分支引用。）
-  const tTail = Date.now();
+  return await finish(newSha);
+
+  /**
+   * GraphQL 快路径：一次 `createCommitOnBranch` 完成建提交 + 移分支。
+   *
+   * `expectedHeadOid` 让 GitHub 原子地校验「远端 tip 就是我们脚下这个 HEAD」：校验不过就什么都不做
+   * （STALE_DATA），不会出现「提交对象建了、分支没移」那个中间态——但它只能表达普通文件，
+   * 所以文件模式不全是 100644 时不能走它（见调用处的判定）。
+   */
+  async function commitViaGraphql() {
+    const additions = [];
+    const deletions = [];
+    for (const c of changes) {
+      if (c.status === "D") {
+        deletions.push({ path: c.path });
+        continue;
+      }
+      const f = uploadable.find((x) => x.path === c.path);
+      if (!f) throw new Error("cannot read " + c.path + " from the index (deleted after the change set was computed?).");
+      additions.push({ path: c.path, contents: f.content.toString("base64") });
+    }
+    const fileChanges = {};
+    if (additions.length) fileChanges.additions = additions;
+    if (deletions.length) fileChanges.deletions = deletions;
+
+    const lines = String(message || "").split("\n");
+    const headline = (lines[0] || "commit").trim() || "commit";
+    const body = lines.slice(1).join("\n").replace(/^\n+/, "").replace(/\s+$/, "");
+    const commitMessage = body ? { headline, body } : { headline };
+
+    // 对账记录在发请求**之前**写：快路径里建提交与移分支是一笔，回执丢了只能从远端反推
+    //（此时还不知道 oid，所以 newSha 留空，靠父链判断）。
+    writeJournal(dataDir, {
+      repo: repoLabel,
+      branch: targetBranch,
+      parentSha: headSha,
+      newSha: null,
+      subject: headline,
+      via: "graphql",
+      createdAt: new Date().toISOString(),
+    });
+
+    const tGql = Date.now();
+    const reply = await callRest(
+      [{
+        id: "commit",
+        method: "POST",
+        url: "https://api.github.com/graphql",
+        timeoutMs: 25_000,
+        json: {
+          query: "mutation($input: CreateCommitOnBranchInput!){ createCommitOnBranch(input:$input){ commit { oid } } }",
+          variables: {
+            input: {
+              branch: { repositoryNameWithOwner: repoLabel, branchName: targetBranch },
+              message: commitMessage,
+              fileChanges,
+              expectedHeadOid: headSha,
+            },
+          },
+        },
+      }],
+      { token },
+    );
+    timer.mark("commitGraphql", Date.now() - tGql);
+    note("API commit " + repoLabel + "@" + targetBranch + ": graphql commit " + (Date.now() - tGql) + "ms");
+
+    if (!reply.ok) throw new Error("creating the commit failed: " + (reply.message || "no reply"));
+    const r = reply.results && reply.results[0];
+    if (!r) throw new Error("creating the commit failed: GitHub returned no result");
+    const data = r.json && r.json.data && r.json.data.createCommitOnBranch;
+    const oid = data && data.commit && data.commit.oid ? String(data.commit.oid) : "";
+    if (oid) {
+      // 补上 oid：下一次对账就能精确比对，而不是靠父链反推。
+      writeJournal(dataDir, {
+        repo: repoLabel,
+        branch: targetBranch,
+        parentSha: headSha,
+        newSha: oid,
+        subject: headline,
+        via: "graphql",
+        createdAt: new Date().toISOString(),
+      });
+      return oid;
+    }
+
+    const errors = r.json && Array.isArray(r.json.errors) ? r.json.errors : [];
+    const first = errors[0] || null;
+    const type = first && first.type ? String(first.type) : "";
+    const detail = first && first.message ? String(first.message) : String(r.text || "").slice(0, 300);
+    if (type === "STALE_DATA" || /Expected branch to point to/i.test(detail)) {
+      const tip = await readRemoteTip(apiBase, branchPath, token);
+      const verdict = tip.sha
+        ? await reconcile(dataDir, { repoLabel, branch: targetBranch, parentSha: headSha, remoteSha: tip.sha, apiBase, token })
+        : null;
+      if (verdict && verdict.landed === true) return verdict.hash;
+      throw new Error(
+        "local HEAD (" + headSha.slice(0, 7) + ") is not at the remote tip of " + targetBranch + " (" +
+          String(tip.sha || "?").slice(0, 7) + "): push or pull first. Nothing was committed." +
+          (verdict && verdict.note ? "\n" + verdict.note : ""),
+      );
+    }
+    throw new Error("creating the commit failed (HTTP " + (r.status || "?") + "): " + (detail || "no error detail"));
+  }
+
+  /** 收尾：本地快进与读回验证并发跑；跑不完就留给后台（journal 还在，下一次提交对账追平）。 */
+  async function finish(hash) {
+    const tTail = Date.now();
   // 本地快进跑完就把对账记录删掉；跑不完（或没跑成）就留着，给下一次提交对账用。
   const syncPromise = syncLocal(cwd, targetBranch, sameAsOrigin, repoLabel).then((r) => {
     if (r.synced || !sameAsOrigin) clearJournal(dataDir, repoLabel, targetBranch);
@@ -851,7 +1007,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
           json: {
             query:
               "query($owner:String!,$name:String!,$oid:GitObjectID!){ repository(owner:$owner,name:$name){ object(oid:$oid){ ... on Commit { signature { isValid state } } } } }",
-            variables: { owner, name, oid: newSha },
+            variables: { owner, name, oid: hash },
           },
         }],
         { token },
@@ -884,7 +1040,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
   ]);
   timer.mark("tail", Date.now() - tTail);
   if (sync) for (const [k, v] of Object.entries(sync.timings || {})) timer.mark(k, v);
-  note("API commit " + newSha.slice(0, 7) + " on " + repoLabel + "@" + targetBranch + ": " + timingLine(timer.timings, timer.total()));
+  note("API commit " + hash.slice(0, 7) + " on " + repoLabel + "@" + targetBranch + ": " + timingLine(timer.timings, timer.total()));
 
   const synced = Boolean(sync && sync.synced);
   const syncNote = sync
@@ -894,7 +1050,7 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
 
   return {
     outcome: "committed",
-    hash: newSha,
+    hash,
     branch: targetBranch,
     owner,
     repo: name,
@@ -906,4 +1062,5 @@ export async function runApiCommit({ cwd, message, paths, repo, branch, dataDir,
     elapsedMs: timer.total(),
     timingLine: timingLine(timer.timings, timer.total()),
   };
+  }
 }
