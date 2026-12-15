@@ -24,7 +24,7 @@
     "test:worker": "node --test worker/test/"
   },
   "devDependencies": {
-    "@rspack/core": "^2.3.4",
+    "@rspack/core": "^2.3.6",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "acorn": "^8.19.0",
