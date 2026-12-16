@@ -1,6 +1,6 @@
 # `githana_api` — pulls
 
-36 endpoints reachable with this App's permission set.
+41 endpoints reachable with this App's permission set.
 Any endpoint outside this list needs a permission this App does not declare, so `api` gets a 403.
 
 | Endpoint | Permission | Action | Notes |
@@ -9,6 +9,11 @@ Any endpoint outside this list needs a permission this App does not declare, so 
 | `POST /repos/{owner}/{repo}/pulls` | pull_requests | write | prefer `githana_pr` |
 | `GET /repos/{owner}/{repo}/pulls/{pull_number}` | contents or pull_requests | read | prefer `githana_pr` |
 | `PATCH /repos/{owner}/{repo}/pulls/{pull_number}` | pull_requests | write | prefer `githana_pr` |
+| `GET /repos/{owner}/{repo}/pulls/{pull_number}/artifacts` | pull_requests | read | prefer `githana_pr` |
+| `DELETE /repos/{owner}/{repo}/pulls/{pull_number}/artifacts/{identifier}` | pull_requests | write | prefer `githana_pr` |
+| `GET /repos/{owner}/{repo}/pulls/{pull_number}/artifacts/{identifier}` | pull_requests | read | prefer `githana_pr` |
+| `PATCH /repos/{owner}/{repo}/pulls/{pull_number}/artifacts/{identifier}` | pull_requests | write | prefer `githana_pr` |
+| `PUT /repos/{owner}/{repo}/pulls/{pull_number}/artifacts/{identifier}` | pull_requests | write | prefer `githana_pr` |
 | `GET /repos/{owner}/{repo}/pulls/{pull_number}/comments` | pull_requests | read | prefer `githana_pr` |
 | `POST /repos/{owner}/{repo}/pulls/{pull_number}/comments` | pull_requests | write | prefer `githana_pr` |
 | `POST /repos/{owner}/{repo}/pulls/{pull_number}/comments/{comment_id}/replies` | pull_requests | write | prefer `githana_pr` |
