@@ -24,10 +24,10 @@
     "test:worker": "node --test worker/test/"
   },
   "devDependencies": {
-    "@rspack/core": "^2.3.6",
-    "@types/react": "^19.3.3",
+    "@rspack/core": "^2.3.7",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "acorn": "^8.19.0",
+    "acorn": "^8.19.2",
     "acorn-walk": "^8.3.5",
     "clean-css": "^5.3.3",
     "html-minifier-terser": "^7.2.0",
@@ -36,11 +36,11 @@
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "terser": "^5.51.4",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "zod": "4.6.7"
   },
   "dependencies": {
     "@hana/app-sdk": "file:./vendor/hana-app-sdk/hana-app-sdk.tgz",
-    "@napi-rs/keyring": "^2.1.2"
+    "@napi-rs/keyring": "^2.1.3"
   }
 }
